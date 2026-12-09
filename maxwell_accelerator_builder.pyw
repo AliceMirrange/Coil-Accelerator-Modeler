@@ -237,7 +237,13 @@ def get_log_path(filename: str) -> Path:
     return LOG_DIR / filename
 
 try:
-    from maxwell2d_toolkit.core import Maxwell2DToolkit, Maxwell2DToolkitError, launch_maxwell2d
+    from maxwell2d_toolkit.core import (
+        ACCELERATOR_POSITION_CALCULATION,
+        ACCELERATOR_POSITION_LIMIT_MM,
+        Maxwell2DToolkit,
+        Maxwell2DToolkitError,
+        launch_maxwell2d,
+    )
     from maxwell2d_toolkit.si import format_si_number, normalize_aedt_scalar
     from maxwell2d_toolkit.initial_position import (
         INITIAL_POSITION_ABSOLUTE,
@@ -1434,7 +1440,7 @@ class AcceleratorBuilderGUI:
             "Optimetrics 创建完成",
             "已添加 AcceleratorScreeningOptimization。\n"
             "Optimizer：保留 AEDT 默认值\n"
-            "目标：Maximize Moving1.Speed"
+            f"目标：{ACCELERATOR_POSITION_CALCULATION} <= {ACCELERATOR_POSITION_LIMIT_MM}mm"
             + ("；Minimize $device_weight\n" if config.material_weight_optimization else "\n")
             + f"优化变量：{len(bounds)} 个；范围已作为纯数字写入 Optimetrics setup。",
             parent=self.root,

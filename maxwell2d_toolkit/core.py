@@ -53,6 +53,8 @@ CAPACITOR_ENERGY_DENSITY_VARIABLE = "$capacitor_energy_density"
 DEVICE_WEIGHT_VARIABLE = "$device_weight"
 PROJECTILE_INITIAL_Z_VARIABLE = "$proj_initZ"
 PROJECTILE_INITIAL_Z_DEFAULT = "0mm"
+ACCELERATOR_POSITION_CALCULATION = "Moving1.Position"
+ACCELERATOR_POSITION_LIMIT_MM = 200
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1206,12 +1208,15 @@ class Maxwell2DToolkit:
         capacitor_energy_density_j_per_g: float = 0.85,
         prepare_variables: bool = True,
         name: str = "AcceleratorScreeningOptimization",
-        calculation: str = "Moving1.Speed",
+        calculation: str = ACCELERATOR_POSITION_CALCULATION,
         solution: str | None = None,
         replace_existing: bool = True,
         initial_position_mode: str = INITIAL_POSITION_ABSOLUTE,
     ) -> tuple[Any, dict[str, tuple[float, float]]]:
         """Create an accelerator optimization setup with SI bounds and AEDT units.
+
+        The default goal is Moving1.Position <= 200 mm over the transient time
+        range. Passing a different calculation maximizes that quantity.
 
         Required project variables are prepared before Optimetrics is created.
         Existing position-factor, duration, and capacitance values are
@@ -1366,13 +1371,14 @@ class Maxwell2DToolkit:
         active_solution = solution or getattr(self.app, "nominal_sweep", None)
         if not active_solution:
             raise ValueError("No nominal Maxwell analysis setup is available for Optimetrics.")
+        is_position_goal = calculation == ACCELERATOR_POSITION_CALCULATION
         setup = _require_result(
             optimizations.add(
                 calculation=calculation,
                 ranges={"Time": None},
                 optimization_type="Optimization",
-                condition="Maximize",
-                goal_value=0,
+                condition="<=" if is_position_goal else "Maximize",
+                goal_value=ACCELERATOR_POSITION_LIMIT_MM / 1000 if is_position_goal else 0,
                 solution=active_solution,
                 name=name,
             ),
