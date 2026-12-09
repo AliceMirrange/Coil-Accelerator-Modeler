@@ -25,6 +25,16 @@ from maxwell2d_toolkit.si import (
     normalize_aedt_scalar,
     verify_aedt_supported_real_variables,
 )
+from maxwell2d_toolkit.initial_position import (
+    INITIAL_POSITION_ABSOLUTE,
+    INITIAL_POSITION_NORMALIZED,
+    PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE,
+    PROJECTILE_INITIAL_Z_NORMALIZED_DEFAULT,
+    initial_position_expression,
+    projectile_move_vector,
+    projectile_move_reminder,
+    validate_normalized_initial_position,
+)
 
 Scalar = int | float | str
 Progress = Callable[[str], None] | None
@@ -85,11 +95,8 @@ TOPOLOGY_FILM_CAPACITOR_SCR = "film_capacitor_scr"
 PROJECTILE_INITIAL_Z_VARIABLE = "$proj_initZ"
 PROJECTILE_INITIAL_Z_DEFAULT = "0mm"
 SCR_HOLD_PULSE_WIDTH = "1e9mm"
-PROJECTILE_MOVE_VECTOR = "0,0,$proj_initZ"
-PROJECTILE_MOVE_REMINDER = (
-    "\u5728\u7ed8\u5236\u5b8c\u52a8\u5b50\u540e\uff0c\u6cbfZ+\u65b9\u5411\u6267\u884cMove\u64cd\u4f5c\uff0c"
-    f"Moving Vector\u4e3a({PROJECTILE_MOVE_VECTOR})"
-)
+PROJECTILE_MOVE_VECTOR = projectile_move_vector()
+PROJECTILE_MOVE_REMINDER = projectile_move_reminder()
 TOPOLOGY_DEFINITIONS: dict[str, str] = {
     TOPOLOGY_SINGLE_BOOST: "单路Boost",
     TOPOLOGY_ODD_EVEN_BOOST: "奇偶Boost",
@@ -675,13 +682,13 @@ VPULSE_NEGATIVE_PIN = "n2"
 VPWL_POSITIVE_PIN = "n1"
 VPWL_NEGATIVE_PIN = "n2"
 
-# Passive Elements:Cap is defined as Terminal n1=%0 and n2=%1.  The user
-# requires each storage capacitor to be rotated once (+90 deg CCW).  The AEDT
-# survey shows that after this exact rotation n2 is the upper pin and n1 the
-# lower pin.  We therefore assign fixed circuit roles (not inferred semantics):
-# upper n2 -> stage input/positive node, lower n1 -> ESR/negative branch.
-CAPACITOR_STAGE_NODE_PIN = "n2"
-CAPACITOR_ESR_PIN = "n1"
+# Cap's initial voltage is V(n1)-V(n2): n1 is positive, n2 is negative.
+# Rotate 270 degrees so positive n1 is above negative n2. Pin identities,
+# rather than screen positions, determine the electrical connections.
+CAPACITOR_POSITIVE_PIN = "n1"
+CAPACITOR_NEGATIVE_PIN = "n2"
+CAPACITOR_STAGE_NODE_PIN = CAPACITOR_POSITIVE_PIN
+CAPACITOR_ESR_PIN = CAPACITOR_NEGATIVE_PIN
 ESR_CAPACITOR_PIN = "n2"
 ESR_GROUND_PIN = "n1"
 
@@ -694,8 +701,8 @@ def _ground_pin_name(component: Any) -> str:
 def rotate_ccw_once(circuit: Any, component: Any) -> None:
     """Apply one +90 degree counter-clockwise Schematic Editor rotation.
 
-    Used for the fixed VPULSE shunt resistor and, in v0.9.0, for each
-    storage capacitor and its ESR resistor.  The rotation changes geometry
+    Used for the fixed VPULSE shunt resistor and each capacitor ESR resistor.
+    The rotation changes geometry
     only; native pin identities remain fixed.
     """
     editor = _schematic_editor(circuit)
@@ -1010,11 +1017,10 @@ def create_storage_capacitor(
     location: Sequence[float],
     angle: int | float = 0,
 ) -> Any:
-    """Create one storage capacitor and rotate it exactly once CCW.
+    """Create one storage capacitor with its positive terminal above negative.
 
-    The fixed AEDT native terminal names are n1/n2.  After the required +90°
-    rotation, n2 is physically above n1.  The generator wires n2 to the stage
-    input node and n1 to the ESR branch.
+    The fixed native terminals are n1 (+) and n2 (-). Three +90 degree
+    rotations orient n1 toward the winding and n2 toward the ground branch.
     """
     capacitor = circuit.modeler.schematic.create_component(
         name=name,
@@ -1027,7 +1033,7 @@ def create_storage_capacitor(
         raise MaxwellCircuitToolkitError(f"Failed to create capacitor {name!r}.")
     set_component_parameter(capacitor, ("C", "Capacitance"), capacitance)
     set_component_parameter(capacitor, ("IC",), initial_voltage)
-    rotate_ccw_once(circuit, capacitor)
+    rotate_ccw_three_times(circuit, capacitor)
     return capacitor
 
 
@@ -1291,10 +1297,10 @@ def connect_storage_capacitor_branch(
     Winding.n1 is the stage-input node.  For n>1 it is also the node fed by
     DIODE_(n-1).n2; for n=1 it is simply the first-stage input node.
 
-    Both Cap and ESR have already been rotated once, so their fixed roles are::
+    Cap is rotated 270 degrees and ESR 90 degrees. Their fixed roles are::
 
-        Winding.n1 -- Cap.n2
-        Cap.n1 -- ESR.n2
+        Winding.n1 -- Cap.n1 (+)
+        Cap.n2 (-) -- ESR.n2
         ESR.n1 -- GND
 
     No pin-order, coordinate, name-candidate, or semantic inference is used.
@@ -1635,6 +1641,8 @@ class AcceleratorCircuitOptions:
     fallback_projectile_initial_z: str = PROJECTILE_INITIAL_Z_DEFAULT
     scr_hold_pulse_width: str = SCR_HOLD_PULSE_WIDTH
     delete_existing_circuit: bool = True
+    initial_position_mode: str = INITIAL_POSITION_ABSOLUTE
+    coil_length_prefix: str = _DEFAULT_PREFIXES["length"]
 
 
 def _validate_stage_indices(stage_indices: Sequence[int], *, topology: str) -> None:
@@ -1681,11 +1689,9 @@ def _vpulse_td_expression(stage_index: int, opt: AcceleratorCircuitOptions) -> s
     base = f"${opt.pos_on_prefix}_{stage_index}"
     if stage_index == 1:
         return base
-    offset = str(opt.projectile_initial_z_variable).strip()
-    if not offset:
-        raise ValueError("projectile_initial_z_variable must not be empty")
-    if not offset.startswith("$"):
-        offset = "$" + offset
+    offset = initial_position_expression(
+        opt.initial_position_mode, opt.coil_length_prefix, opt.projectile_initial_z_variable
+    )
     return f"{base}-{offset}"
 
 
@@ -1834,9 +1840,8 @@ def _place_boost_topology(
             angle=0,
         )
 
-        # Per-stage storage branch.  Cap and ESR are both placed at 0° and
-        # then rotated exactly once +90° CCW.  Their fixed post-rotation pin
-        # roles are Cap.n2(stage node)/n1(ESR) and ESR.n2(cap)/n1(ground).
+        # Cap rotates 270 degrees: n1 (+) faces the winding, n2 (-) the ESR.
+        # ESR rotates 90 degrees: n2 faces Cap, n1 faces ground.
         vinit_ref = str(opt.initial_voltage_variable).strip()
         if not vinit_ref.startswith("$"):
             vinit_ref = "$" + vinit_ref
@@ -2097,6 +2102,22 @@ def build_accelerator_external_circuit(
     """
     opt = options or AcceleratorCircuitOptions()
     topology_display_name(opt.topology)  # validate early
+    initial_position_expression(
+        opt.initial_position_mode, opt.coil_length_prefix, opt.projectile_initial_z_variable
+    )
+    if opt.initial_position_mode == INITIAL_POSITION_NORMALIZED:
+        initial_variables = {}
+        if PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE not in get_project_variable_names(maxwell_app):
+            initial_variables[PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE] = PROJECTILE_INITIAL_Z_NORMALIZED_DEFAULT
+            set_global_variables_low_level(maxwell_app, initial_variables, overwrite_existing=False, verify=True)
+        validate_normalized_initial_position(maxwell_app, opt.coil_length_prefix)
+    else:
+        initial_variables = ensure_projectile_initial_z_variable(
+            maxwell_app,
+            variable_name=opt.projectile_initial_z_variable,
+            fallback_value=opt.fallback_projectile_initial_z,
+            verify=True,
+        )
 
     _report(progress, "正在由 External Windings 创建 Maxwell Circuit Design…")
     circuit = create_external_circuit_design(
@@ -2138,14 +2159,7 @@ def build_accelerator_external_circuit(
         verify=True,
     )
     created_variables[first_position_name] = first_position_value
-    created_variables.update(
-        ensure_projectile_initial_z_variable(
-            maxwell_app,
-            variable_name=opt.projectile_initial_z_variable,
-            fallback_value=opt.fallback_projectile_initial_z,
-            verify=True,
-        )
-    )
+    created_variables.update(initial_variables)
 
     _report(progress, f"正在生成拓扑：{topology_display_name(opt.topology)}…")
     created_storage = ensure_storage_capacitor_variables_for_indices(

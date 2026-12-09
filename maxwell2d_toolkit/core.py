@@ -27,6 +27,14 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, MutableMapping, Sequence
 import logging
 
+from .initial_position import (
+    INITIAL_POSITION_ABSOLUTE,
+    INITIAL_POSITION_NORMALIZED,
+    PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE,
+    initial_position_default,
+    initial_position_variable,
+    validate_normalized_initial_position,
+)
 from .si import (
     format_aedt_value_from_si,
     format_si_number,
@@ -1025,6 +1033,7 @@ class Maxwell2DToolkit:
         default_initial_voltage: Scalar = "390V",
         material_weight_optimization: bool = False,
         capacitor_energy_density_j_per_g: float = 0.85,
+        initial_position_mode: str = INITIAL_POSITION_ABSOLUTE,
     ) -> dict[str, Scalar]:
         """Prepare project variables required by accelerator Optimetrics.
 
@@ -1070,10 +1079,11 @@ class Maxwell2DToolkit:
             else [f"${inner_diameter_prefix}_{index}" for index in range(1, stage_count + 1)]
         )
 
+        initial_variable = initial_position_variable(initial_position_mode)
         foundation: dict[str, Scalar] = {}
         position_on_expressions: dict[str, Scalar] = {}
-        if PROJECTILE_INITIAL_Z_VARIABLE not in available:
-            foundation[PROJECTILE_INITIAL_Z_VARIABLE] = PROJECTILE_INITIAL_Z_DEFAULT
+        if initial_variable not in available:
+            foundation[initial_variable] = initial_position_default(initial_position_mode)
         for index in range(1, stage_count + 1):
             center = center_names[index - 1]
             foundation[center] = f"{z_start_names[index - 1]}+{length_names[index - 1]}/2"
@@ -1161,6 +1171,8 @@ class Maxwell2DToolkit:
             self.set_global_variables(weight_expressions, verify=True)
         generated = {**foundation, **position_on_expressions, **weight_expressions}
         self.verify_supported_real_variables(generated)
+        if initial_position_mode == INITIAL_POSITION_NORMALIZED:
+            validate_normalized_initial_position(self.app, coil_length_prefix)
         return generated
 
     def create_accelerator_screening_optimization(
@@ -1197,6 +1209,7 @@ class Maxwell2DToolkit:
         calculation: str = "Moving1.Speed",
         solution: str | None = None,
         replace_existing: bool = True,
+        initial_position_mode: str = INITIAL_POSITION_ABSOLUTE,
     ) -> tuple[Any, dict[str, tuple[float, float]]]:
         """Create an accelerator optimization setup with SI bounds and AEDT units.
 
@@ -1214,6 +1227,7 @@ class Maxwell2DToolkit:
 
         if stage_count < 2:
             raise ValueError("Accelerator optimization requires at least two coil stages.")
+        initial_variable = initial_position_variable(initial_position_mode)
         if position_mode not in POSITION_MODES:
             raise ValueError(f"Unsupported POSon mode: {position_mode!r}")
 
@@ -1265,6 +1279,7 @@ class Maxwell2DToolkit:
                 default_initial_voltage=default_initial_voltage,
                 material_weight_optimization=material_weight_optimization,
                 capacitor_energy_density_j_per_g=capacitor_energy_density_j_per_g,
+                initial_position_mode=initial_position_mode,
             )
 
         required = (
@@ -1276,7 +1291,7 @@ class Maxwell2DToolkit:
             + outer_diameter_names
             + turns_names
             + gap_names
-            + [PROJECTILE_INITIAL_Z_VARIABLE]
+            + [initial_variable]
             + (
                 resistivity_names + material_selector_names + [DEVICE_WEIGHT_VARIABLE]
                 if material_weight_optimization
@@ -1288,6 +1303,8 @@ class Maxwell2DToolkit:
         if missing:
             raise ValueError("Missing project variables required by Optimetrics: " + ", ".join(missing))
         evaluated = self.verify_supported_real_variables(required)
+        if initial_position_mode == INITIAL_POSITION_NORMALIZED:
+            validate_normalized_initial_position(self.app, coil_length_prefix)
 
         centers_m = [evaluated[variable] for variable in center_names]
         intervals_m = [
@@ -1335,7 +1352,9 @@ class Maxwell2DToolkit:
         if material_weight_optimization:
             for variable in material_selector_names:
                 bounds[variable] = (0.0, 1.0)
-        bounds[PROJECTILE_INITIAL_Z_VARIABLE] = (0.0, 0.012)
+        bounds[initial_variable] = (
+            (0.0, 1.0) if initial_position_mode == INITIAL_POSITION_NORMALIZED else (0.0, 0.012)
+        )
 
         optimizations = self.app.optimizations
         existing = getattr(optimizations, "design_setups", {})
@@ -1360,6 +1379,16 @@ class Maxwell2DToolkit:
             f"create Optimetrics setup {name!r}",
         )
         setup.auto_update = False
+        inactive_initial_variable = (
+            PROJECTILE_INITIAL_Z_VARIABLE
+            if initial_position_mode == INITIAL_POSITION_NORMALIZED
+            else PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE
+        )
+        if inactive_initial_variable in available:
+            _require_true(
+                self.app.deactivate_variable_optimization(inactive_initial_variable),
+                f"deactivate inactive initial-position variable {inactive_initial_variable!r}",
+            )
         if "Variables" not in setup.props:
             setup.props["Variables"] = {}
         if "StartingPoint" not in setup.props:

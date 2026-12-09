@@ -12,6 +12,14 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
+from maxwell2d_toolkit.initial_position import (
+    INITIAL_POSITION_ABSOLUTE,
+    INITIAL_POSITION_NORMALIZED,
+    projectile_move_vector,
+    projectile_move_reminder,
+    validate_initial_position_mode,
+)
+
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 
 try:
@@ -78,6 +86,8 @@ class GUIConfig:
     fallback_initial_voltage: str
     fallback_esr: str
     fallback_last_resistance: str
+    initial_position_mode: str = INITIAL_POSITION_ABSOLUTE
+    coil_length_prefix: str = "coil_Len"
 
 
 def _release_aedt(app: Any, *, non_graphical: bool) -> None:
@@ -169,6 +179,8 @@ def build_circuit(config: GUIConfig, progress) -> dict[str, Any]:
             fallback_esr=config.fallback_esr,
             fallback_last_resistance=config.fallback_last_resistance,
             delete_existing_circuit=config.delete_existing,
+            initial_position_mode=config.initial_position_mode,
+            coil_length_prefix=config.coil_length_prefix,
         )
 
         netlist = config.project_path.with_name(
@@ -202,6 +214,7 @@ def build_circuit(config: GUIConfig, progress) -> dict[str, Any]:
             "ground_count": len(result.grounds),
             "created_variables": dict(result.created_variables),
             "netlist_path": str(result.netlist_path or netlist),
+            "projectile_move_reminder": projectile_move_reminder(config.initial_position_mode, config.coil_length_prefix),
         }
     except BaseException as exc:
         primary_error = exc
@@ -289,6 +302,7 @@ class CircuitBuilderGUI:
         maxwell_design: tk.StringVar | None = None,
         aedt_version: tk.StringVar | None = None,
         non_graphical: tk.BooleanVar | None = None,
+        initial_position_mode: tk.StringVar | None = None,
         manage_window: bool = True,
     ) -> None:
         self.root = root
@@ -310,6 +324,9 @@ class CircuitBuilderGUI:
         self.aedt_version = aedt_version or tk.StringVar(value=defaults["aedt_version"])
         self.non_graphical = non_graphical or tk.BooleanVar(value=defaults.getboolean("non_graphical"))
         self.delete_existing = tk.BooleanVar(value=defaults.getboolean("delete_existing_circuit"))
+        self.initial_position_mode = initial_position_mode or tk.StringVar(
+            value=defaults.get("initial_position_mode", "absolute")
+        )
 
         topology_pairs = available_topologies() if TOOLKIT_IMPORT_ERROR is None else [("single_boost", "单路Boost")]
         self.topology_pairs = topology_pairs
@@ -355,12 +372,15 @@ class CircuitBuilderGUI:
         self.esr_prefix = prefixes["esr"]
         self.initial_voltage_variable = prefixes["initial_voltage"]
         self.last_resistance_variable = prefixes["last_resistance"]
+        self.coil_length_prefix = prefixes["length"]
 
         self.status = tk.StringVar(value="就绪。请选择包含 External Winding 的 Maxwell 工程。")
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.worker: threading.Thread | None = None
 
         self._build_ui()
+        self.initial_position_mode.trace_add("write", self._update_projectile_move_reminder)
+        self._update_projectile_move_reminder()
 
     def _build_ui(self) -> None:
         general = ttk.Frame(self.root, padding=12)
@@ -412,6 +432,14 @@ class CircuitBuilderGUI:
             ttk.Label(general, text=label).grid(row=row, column=0, sticky="w", pady=5)
             ttk.Entry(general, textvariable=variable, width=30).grid(row=row, column=1, sticky="w", padx=6)
 
+        initial_position_controls = ttk.Frame(general)
+        initial_position_controls.grid(row=11, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Label(initial_position_controls, text="初始位置：").pack(side="left")
+        for label, mode in (("绝对初始位置", INITIAL_POSITION_ABSOLUTE), ("归一化初始位置", INITIAL_POSITION_NORMALIZED)):
+            ttk.Radiobutton(
+                initial_position_controls, text=label, variable=self.initial_position_mode, value=mode
+            ).pack(side="left", padx=8)
+
         self.move_reminder_label = tk.Label(
             general,
             text=(
@@ -424,10 +452,10 @@ class CircuitBuilderGUI:
             justify="left",
             cursor="hand2",
         )
-        self.move_reminder_label.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(12, 3))
+        self.move_reminder_label.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(12, 3))
         self.move_reminder_label.bind("<Button-1>", self._copy_projectile_move_vector)
         ttk.Button(general, text="打开 default.ini", command=lambda: os.startfile(self.config_path)).grid(
-            row=12, column=2, sticky="e", pady=(6, 3)
+            row=13, column=2, sticky="e", pady=(6, 3)
         )
         general.columnconfigure(1, weight=1)
 
@@ -445,11 +473,19 @@ class CircuitBuilderGUI:
         )
         self.sync_button.pack(side="right", padx=(0, 8))
 
+    def _update_projectile_move_reminder(self, *_args: Any) -> None:
+        self.move_reminder_label.configure(
+            text="重要提示：" + projectile_move_reminder(self.initial_position_mode.get(), self.coil_length_prefix)
+            + "；点击本行复制 Moving Vector",
+            wraplength=1000,
+        )
+
     def _copy_projectile_move_vector(self, _event: Any = None) -> None:
+        vector = projectile_move_vector(self.initial_position_mode.get(), self.coil_length_prefix)
         self.root.clipboard_clear()
-        self.root.clipboard_append(PROJECTILE_MOVE_VECTOR)
+        self.root.clipboard_append(vector)
         self.root.update_idletasks()
-        self.status.set(f"\u5df2\u590d\u5236 Moving Vector\uff1a{PROJECTILE_MOVE_VECTOR}")
+        self.status.set(f"已复制 Moving Vector：{vector}")
 
     def _browse_project(self) -> None:
         initial = Path(self.project_path.get())
@@ -534,6 +570,8 @@ class CircuitBuilderGUI:
             fallback_initial_voltage=self.fallback_initial_voltage.get().strip(),
             fallback_esr=self.fallback_esr.get().strip(),
             fallback_last_resistance=self.fallback_last_resistance,
+            initial_position_mode=validate_initial_position_mode(self.initial_position_mode.get()),
+            coil_length_prefix=self.coil_length_prefix,
         )
 
     def _start_build(self) -> None:
@@ -687,7 +725,7 @@ class CircuitBuilderGUI:
                         f"共享二极管模型：{self.diode_model_name.get() if diode_count else '未使用'}\n"
                         f"Netlist：{payload['netlist_path']}\n\n"
                         f"本次新建项目变量：{created_text}\n\n"
-                        f"动子位置提醒：\n{PROJECTILE_MOVE_REMINDER}",
+                        f"动子位置提醒：\n{payload['projectile_move_reminder']}",
                         parent=self.root,
                     )
                     return

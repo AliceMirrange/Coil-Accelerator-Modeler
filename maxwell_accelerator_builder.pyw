@@ -43,7 +43,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = SCRIPT_DIR / "default.ini"
 LOG_DIR = SCRIPT_DIR / "logs"
 GUI_FONT_FAMILY = "Microsoft YaHei UI"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 WINDOW_TITLE = f"Coil Accelerator Modeler {APP_VERSION}"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -147,6 +147,10 @@ def load_builder_settings(path: str | Path = CONFIG_PATH) -> ConfigParser:
         raise ValueError("Variable prefixes in INI must be unique")
 
     gui = parser["gui_defaults"]
+    if not parser.has_option("gui_defaults", "initial_position_mode"):
+        gui["initial_position_mode"] = "absolute"
+    if gui["initial_position_mode"] not in {"absolute", "normalized"}:
+        raise ValueError("gui_defaults.initial_position_mode must be absolute or normalized")
     if gui["inner_mode"] not in {"common", "independent"}:
         raise ValueError("gui_defaults.inner_mode must be common or independent")
     if gui["gap_mode"] not in {"common", "independent"}:
@@ -235,6 +239,13 @@ def get_log_path(filename: str) -> Path:
 try:
     from maxwell2d_toolkit.core import Maxwell2DToolkit, Maxwell2DToolkitError, launch_maxwell2d
     from maxwell2d_toolkit.si import format_si_number, normalize_aedt_scalar
+    from maxwell2d_toolkit.initial_position import (
+        INITIAL_POSITION_ABSOLUTE,
+        INITIAL_POSITION_NORMALIZED,
+        initial_position_default,
+        initial_position_variable,
+        validate_initial_position_mode,
+    )
 except Exception as _toolkit_import_error:  # handled cleanly by main()
     Maxwell2DToolkit = None  # type: ignore[assignment]
     Maxwell2DToolkitError = RuntimeError  # type: ignore[assignment,misc]
@@ -353,6 +364,7 @@ class BuildConfig:
     default_initial_voltage: str = "390V"
     material_weight_optimization: bool = False
     capacitor_energy_density_j_per_g: float = 0.85
+    initial_position_mode: str = INITIAL_POSITION_ABSOLUTE
 
 
 @dataclass
@@ -464,6 +476,7 @@ def build_project_variable_map(config: BuildConfig) -> dict[str, str]:
             f"({fill_i}*{length_i}*({outer_i}-{di_ref}))"
         )
 
+    variables[initial_position_variable(config.initial_position_mode)] = initial_position_default(config.initial_position_mode)
     return variables
 
 
@@ -673,6 +686,7 @@ def add_screening_optimization(
             "position_on_prefix": p.pos_on,
             "position_factor_prefix": p.position_factor,
             "position_mode": config.position_mode,
+            "initial_position_mode": config.initial_position_mode,
             "first_stage_position_on": config.first_stage_position_on,
             "position_duration_prefix": p.pos_dur,
             "capacitance_prefix": p.capacitance,
@@ -737,6 +751,7 @@ class AcceleratorBuilderGUI:
         self.inner_mode = tk.StringVar(value=defaults["inner_mode"])
         self.gap_mode = tk.StringVar(value=defaults["gap_mode"])
         self.position_mode = tk.StringVar(value=defaults["position_mode"])
+        self.initial_position_mode = tk.StringVar(value=defaults.get("initial_position_mode", "absolute"))
         self.material_weight_optimization = tk.BooleanVar(
             value=defaults.getboolean("material_weight_optimization")
         )
@@ -848,6 +863,14 @@ class AcceleratorBuilderGUI:
             row=1, column=8, columnspan=2, sticky="w", pady=(8, 0)
         )
         self._update_optimization_state()
+
+        ttk.Label(modes, text="初始位置：").grid(row=2, column=0, sticky="w", padx=4, pady=(8, 0))
+        ttk.Radiobutton(
+            modes, text="绝对初始位置", variable=self.initial_position_mode, value=INITIAL_POSITION_ABSOLUTE
+        ).grid(row=2, column=1, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Radiobutton(
+            modes, text="归一化初始位置", variable=self.initial_position_mode, value=INITIAL_POSITION_NORMALIZED
+        ).grid(row=2, column=3, columnspan=2, sticky="w", padx=(20, 0), pady=(8, 0))
 
         table_frame = ttk.Frame(self.model_tab, padding=(10, 0, 10, 10))
         table_frame.pack(fill="both", expand=True)
@@ -1158,6 +1181,7 @@ class AcceleratorBuilderGUI:
             prefixes=prefixes,
             coils=tuple(coils),
             position_mode=position_mode,
+            initial_position_mode=validate_initial_position_mode(self.initial_position_mode.get()),
             first_stage_position_on=normalize_aedt_scalar(
                 self.settings.get("initial_values", "first_stage_pos_on"), "length"
             ),
@@ -1452,6 +1476,7 @@ def main() -> None:
             maxwell_design=model_gui.design_name,
             aedt_version=model_gui.aedt_version,
             non_graphical=model_gui.non_graphical,
+            initial_position_mode=model_gui.initial_position_mode,
             manage_window=False,
         )
         root.protocol(

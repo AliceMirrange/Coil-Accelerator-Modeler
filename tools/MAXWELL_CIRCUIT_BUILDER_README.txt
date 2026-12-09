@@ -1,5 +1,6 @@
 Maxwell Circuit 电路生成器
 ================================
+版本：1.1.0
 
 入口：maxwell_accelerator_builder.pyw 的“External Circuit 生成器”页
 配置：default.ini
@@ -42,15 +43,26 @@ DIODE：
   n1 = anode
   n2 = cathode
 
+Cap：
+  n1 = positive (+)，初始电压的正参考端
+  n2 = negative (-)，初始电压的负参考端
+
 朝向
 ----
 SW_V4：放置 0° 后连续 3 次 +90° 逆时针 Rotate，不 Flip。
 VPWL/VPULSE：保持默认 0°，不执行 Rotate；因此竖直，n1 在上（+），n2 在下（-）。
 R_VPULSE：放置 0° 后执行 1 次 +90° 逆时针 Rotate；因此竖直，n2 在上、n1 在下。
+Cap：放置 0° 后执行 3 次 +90° 逆时针 Rotate；正极 n1 在上、负极 n2 在下。
+R_ESR：放置 0° 后执行 1 次 +90° 逆时针 Rotate，n2 在上、n1 在下。
 Winding / R_coil / DIODE：保持默认 0°。
 
 单路Boost固定接线
 -----------------
+储能支路（两种 Boost 共用）：
+  Winding_n.n1 -> C_storage_n.n1（正极）
+  C_storage_n.n2（负极）-> R_ESR_n.n2
+  R_ESR_n.n1 -> Ground
+
 主回路：
   Winding_n.n2 -> R_coil_n.n1
   R_coil_n.n2   -> DIODE_n.n1
@@ -77,14 +89,14 @@ VPULSE 并联电阻（阻值由 INI 的 vpulse.shunt_resistance 设置）：
 奇偶Boost固定级联
 -----------------
 奇数链：
-  DIODE_(2n+1).n2 -> C_storage_(2n+3).n2（电容正极）
+  DIODE_(2n+1).n2 -> C_storage_(2n+3).n1（电容正极）
 偶数链：
-  DIODE_(2n).n2   -> C_storage_(2n+2).n2（电容正极）
+  DIODE_(2n).n2   -> C_storage_(2n+2).n1（电容正极）
 
 奇数级显示在上排，偶数级显示在下排，同奇偶级在各自排内从左到右排列。
 两条链分别闭合，两个返回电阻共用项目变量 $Rlast：
-  最后偶数级 DIODE_(2n).n2   -> R_last_even -> C_storage_(2n).n2
-  最后奇数级 DIODE_(2n-1).n2 -> R_last_odd  -> C_storage_(2n-1).n2
+  最后偶数级 DIODE_(2n).n2   -> R_last_even -> C_storage_(2n).n1
+  最后奇数级 DIODE_(2n-1).n2 -> R_last_odd  -> C_storage_(2n-1).n1
 奇偶Boost至少需要 2 级，以保证奇数链和偶数链各有一级。
 
 删除的旧逻辑
@@ -127,13 +139,31 @@ Period 默认 = 1e9mm
 缺失的 $proj_initZ 默认建立为 0mm；已存在变量不覆盖。
 生成器页面和完成对话框提醒：在绘制完动子后，沿Z+方向执行Move操作，Moving Vector为(0,0,$proj_initZ)。
 
+归一化初始位置（v1.1.0）
+-----------------------
+两页的“绝对初始位置 / 归一化初始位置”单选框共享选择；启动默认值由
+[gui_defaults] initial_position_mode = absolute 或 normalized 决定。
+绝对模式保留上述 $proj_initZ 逻辑及 0–12mm 优化范围。
+归一化模式使用无单位的 $proj_initZ_Norm，缺失时为 0，允许 0–1（含边界）。
+已有合法值保持不变；带单位、越界、非实数或非有限数值会报错。
+归一化模式的 Moving Vector：
+  0,0,$proj_initZ_Norm*$coil_Len_1
+归一化模式的第二级起 VPULSE Td：
+  $POSon_n-$proj_initZ_Norm*$coil_Len_1
+线圈长度变量名始终遵循 [variable_prefixes] length。设为 Coil_Len 时，
+上述表达式中的 $coil_Len_1 对应替换为 $Coil_Len_1。
+第一级保持原有预触发逻辑。提示行可点击复制当前模式的 Moving Vector。
+更换模式后，重新生成 External Circuit、添加 Optimization Setup，并在 AEDT 中
+同步修改动子的 Move 向量。程序不会自动重写用户已经绘制的动子或 Move 历史。
+Optimetrics 只启用所选初始位置变量；归一化范围为无单位的 Min=0、Max=1。
+
 薄膜电容+模拟SCR
 -----------------
 每一级独立成环，各级之间没有直接连线：
-  C_film_n.n2 -> Winding_n.n1
+  C_film_n.n1（正极）-> Winding_n.n1
   Winding_n.n2 -> DIODE_n.n1
   DIODE_n.n2 -> SW_n.n1
-  SW_n.n2 -> C_film_n.n1 -> Ground
+  SW_n.n2 -> C_film_n.n2（负极）-> Ground
 
 控制回路使用 VPULSE：
   VPULSE_n.n1 -> SW_n.n3
