@@ -1,6 +1,6 @@
 Maxwell Circuit 电路生成器
 ================================
-版本：1.1.0
+版本：1.1.1
 
 入口：maxwell_accelerator_builder.pyw 的“External Circuit 生成器”页
 配置：default.ini
@@ -9,6 +9,23 @@ SW_V4、VPWL/VPULSE 与位置变量回退参数只在 default.ini 中编辑，GU
 
 默认工程文件：
 E:/Ansys/Maxwell/LinearAcceleratorGenerator/LinearAccelerator_20260807_205932.aedt
+
+导出 Circuit 并同步 Parameter Values（v1.1.1）
+------------------------------------------
+选择已有的 Maxwell2D Design 和 Maxwell Circuit Design 后，直接点击
+“导出 Circuit 并同步 Parameter Values”。无需先生成过 .sph，程序会：
+1. 从指定名称的现有 Maxwell Circuit 重新导出 .sph。
+2. 将该 .sph 导入 Maxwell 的 External Circuit excitation。
+3. 从本次导出的网表中找出实际出现的独立项目全局变量，把 Parameter Values
+   选项卡的 Value 写为同名变量，例如 $Armature_thickness -> $Armature_thickness、
+   $C_1 -> $C_1。dependent variables（如 $coil_R_1）不参与。
+4. 保存 AEDT 工程。修改 Circuit 后可再次点击，同步会重新导出最新网表。
+
+工作目录的 t91703 plate test.aedt 副本已验证：28 个参数成功映射；将 $C_1
+改为 800uF 后，MaxCircuit 新导出的网表中 $C_1=0.0008F。原工程未修改。
+同一副本的 Setup1 已在单核设置下完成瞬态求解；该工程的机械瞬态不支持
+多核自动 HPC 时间分解法。
+此版本还包含默认 Optimetrics 目标 Moving1.Position <= 200mm 的改动。
 
 固定引脚原则（v0.11.1）
 -----------------------

@@ -30,14 +30,14 @@ try:
         TOPOLOGY_SINGLE_BOOST,
         available_topologies,
         build_accelerator_external_circuit,
-        mirror_external_circuit_project_variables,
+        refresh_external_circuit_project_variables,
         topology_display_name,
     )
     TOOLKIT_IMPORT_ERROR = None
 except Exception as exc:  # shown in GUI instead of crashing a .pyw silently
     AcceleratorCircuitOptions = None  # type: ignore[assignment]
     build_accelerator_external_circuit = None  # type: ignore[assignment]
-    mirror_external_circuit_project_variables = None  # type: ignore[assignment]
+    refresh_external_circuit_project_variables = None  # type: ignore[assignment]
     PROJECTILE_MOVE_REMINDER = (
         "\u5728\u7ed8\u5236\u5b8c\u52a8\u5b50\u540e\uff0c\u6cbfZ+\u65b9\u5411\u6267\u884cMove\u64cd\u4f5c\uff0c"
         "Moving Vector\u4e3a(0,0,$proj_initZ)"
@@ -230,8 +230,8 @@ def build_circuit(config: GUIConfig, progress) -> dict[str, Any]:
 
 
 def sync_external_circuit_parameters(config: GUIConfig, progress) -> dict[str, Any]:
-    """Mirror External Circuit project-parameter names into their Value fields."""
-    if mirror_external_circuit_project_variables is None:
+    """Re-export the selected Circuit, import it, and bind Parameter Values."""
+    if refresh_external_circuit_project_variables is None:
         raise RuntimeError(f"Cannot import maxwell_circuit_toolkit: {TOOLKIT_IMPORT_ERROR}")
     if not config.project_path.exists():
         raise FileNotFoundError(f"AEDT 工程不存在：{config.project_path}")
@@ -239,17 +239,12 @@ def sync_external_circuit_parameters(config: GUIConfig, progress) -> dict[str, A
     netlist = config.project_path.with_name(
         f"{config.project_path.stem}_{config.circuit_design}.sph"
     )
-    if not netlist.is_file():
-        raise FileNotFoundError(
-            "未找到与当前 Circuit Design 对应的已导出 .sph："
-            f"{netlist}\n请先用“生成并回写 External Circuit”生成一次电路。"
-        )
 
     app = None
     primary_error: BaseException | None = None
     try:
         progress("正在导入 PyAEDT…")
-        from ansys.aedt.core import Maxwell2d
+        from ansys.aedt.core import Maxwell2d, MaxwellCircuit
 
         progress("正在连接/启动 AEDT，并打开 Maxwell2D Design…")
         app = Maxwell2d(
@@ -260,11 +255,23 @@ def sync_external_circuit_parameters(config: GUIConfig, progress) -> dict[str, A
             new_desktop=bool(config.non_graphical),
             close_on_exit=False,
         )
-        progress("正在筛选 Maxwell Circuit 实际使用的独立项目全局变量…")
-        mapping = mirror_external_circuit_project_variables(
-            app,
+        if config.circuit_design not in app.design_list:
+            raise ValueError(f"工程中不存在 Maxwell Circuit Design：{config.circuit_design}")
+        circuit = MaxwellCircuit(
+            project=str(config.project_path),
+            design=config.circuit_design,
+            version=config.aedt_version,
+            non_graphical=config.non_graphical,
+            new_desktop=False,
+            close_on_exit=False,
+        )
+        if circuit.design_type != "Maxwell Circuit":
+            raise ValueError(f"{config.circuit_design} 不是 Maxwell Circuit Design。")
+        netlist, mapping = refresh_external_circuit_project_variables(
+            app, circuit,
             circuit_design=config.circuit_design,
             netlist_path=netlist,
+            progress=progress,
         )
         progress("正在保存 AEDT 工程…")
         try:
@@ -468,7 +475,7 @@ class CircuitBuilderGUI:
         self.build_button.pack(side="right")
         self.sync_button = ttk.Button(
             bottom,
-            text="同步 Circuit 全局变量 → Parameter Values",
+            text="导出 Circuit 并同步 Parameter Values",
             command=self._start_sync_parameters,
         )
         self.sync_button.pack(side="right", padx=(0, 8))
@@ -617,7 +624,7 @@ class CircuitBuilderGUI:
         self.build_button.configure(state="disabled")
         self.sync_button.configure(state="disabled")
         self.progress.start(12)
-        self.status.set("正在同步 External Circuit Parameter Values…")
+        self.status.set("正在导出 Circuit 并同步 Parameter Values…")
         self.worker = threading.Thread(target=self._sync_worker, args=(config,), daemon=True)
         self.worker.start()
         self.root.after(100, self._poll_events)
@@ -679,11 +686,11 @@ class CircuitBuilderGUI:
                     if len(preview) > 800:
                         preview = preview[:800] + "…"
                     self.status.set(
-                        f"完成：已提交 {int(payload['parameter_count'])} 个 Parameter Values 映射。"
+                        f"完成：已导入 Circuit 并同步 {int(payload['parameter_count'])} 个 Parameter Values 映射。"
                     )
                     messagebox.showinfo(
                         "Parameter Values 同步完成",
-                        f"已将 {payload['parameter_count']} 个 External Circuit 参数映射为同名项目全局变量。\n"
+                        f"已重新导出并导入 {self.circuit_design.get()}，将 {payload['parameter_count']} 个 External Circuit 参数映射为同名项目全局变量。\n"
                         f"Netlist：{payload['netlist_path']}\n\n"
                         f"映射：{preview}",
                         parent=self.root,

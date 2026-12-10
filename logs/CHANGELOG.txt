@@ -1,3 +1,17 @@
+v1.1.1 (2026-12-10)
+===================
+修复与改进
+----------
+- “导出 Circuit 并同步 Parameter Values”直接打开工程中指定名称的现有 Maxwell Circuit Design，重新导出 .sph、导入 Maxwell External Circuit excitation，然后把电路网表实际引用的独立项目全局变量映射到同名 Value。无需先运行“生成并回写 External Circuit”，也无需预先存在 .sph。
+- 导出未产生非空网表时立即报错；指定 Circuit Design 不存在或不是 Maxwell Circuit 时明确提示。依旧排除 $coil_R_n 等 dependent variables，避免向 Parameter Values 写入不可赋值的变量。
+- 默认 Optimetrics 目标改为 Moving1.Position <= 200mm；界面完成提示同步更新。显式指定其他计算量时，仍使用 Maximize。
+- 软件标题与包版本更新为 1.1.1。
+
+验证
+----
+- 15 项回归检查通过。使用工作目录下的 t91703 plate test.aedt 副本在 AEDT 2024 R2 / PyAEDT 1.11.0 验证：无预存 .sph 时导出、导入和 28 个独立项目变量映射成功；保存后的 Parameter Values 中 $Armature_thickness 和 $C_1 的 Value 分别为同名全局变量。把 $C_1 从 1200uF 改为 800uF 后，MaxCircuit 再导出的 .sph 显示 0.0008F。原始工程保持不变。
+- 同一工程副本在单核设置下完成 Setup1 瞬态求解，AEDT 报告 Normal completion。多核自动 HPC 的时间分解法不支持该工程的机械瞬态，故验证采用单核。
+
 v1.1.0 (2026-12-09)
 ===================
 修复

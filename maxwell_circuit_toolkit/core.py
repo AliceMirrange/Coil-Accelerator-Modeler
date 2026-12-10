@@ -1509,6 +1509,8 @@ def export_and_assign_external_circuit(
     ok = circuit.export_netlist_from_schematic(output_file=str(path))
     if ok is False:
         raise MaxwellCircuitToolkitError(f"Failed to export Maxwell Circuit netlist: {path}")
+    if not path.is_file() or path.stat().st_size == 0:
+        raise MaxwellCircuitToolkitError(f"Maxwell Circuit export produced no netlist: {path}")
     ok = maxwell_app.edit_external_circuit(
         netlist_file_path=str(path),
         schematic_design_name=circuit_design,
@@ -1577,6 +1579,31 @@ def mirror_external_circuit_project_variables(
             "External Circuit Parameter Values."
         )
     return parameters
+
+
+def refresh_external_circuit_project_variables(
+    maxwell_app: Any,
+    circuit: Any,
+    *,
+    circuit_design: str,
+    netlist_path: str | Path,
+    progress: Progress = None,
+) -> tuple[Path, dict[str, str]]:
+    """Export the selected existing Circuit, import it, then bind its parameters.
+
+    The parameter list comes from this export, never from a prior ``.sph``.
+    Only independent project variables that occur in the exported circuit are
+    assigned to their names in Edit External Circuit -> Parameter Values.
+    """
+    _report(progress, f"正在导出 Maxwell Circuit Design {circuit_design}…")
+    path = export_and_assign_external_circuit(
+        maxwell_app, circuit, circuit_design=circuit_design, netlist_path=netlist_path
+    )
+    _report(progress, "已导入 External Circuit excitation，正在同步 Parameter Values…")
+    mapping = mirror_external_circuit_project_variables(
+        maxwell_app, circuit_design=circuit_design, netlist_path=path
+    )
+    return path, mapping
 
 
 @dataclass(slots=True)
