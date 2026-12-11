@@ -23,7 +23,7 @@ from maxwell2d_toolkit.initial_position import (
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 
 try:
-    from maxwell_circuit_toolkit.core import ensure_initial_position_variables
+    from maxwell_circuit_toolkit.core import ensure_initial_position_variables, resolve_maxwell2d_design
     from maxwell_circuit_toolkit import (
         AcceleratorCircuitOptions,
         PROJECTILE_MOVE_VECTOR,
@@ -122,6 +122,54 @@ def _release_aedt(app: Any, *, non_graphical: bool) -> None:
             close()
 
 
+def _connect_maxwell2d(config: GUIConfig, progress, *, require_circuit: bool = False) -> Any:
+    """Inspect the existing project before constructing a typed PyAEDT app."""
+    from ansys.aedt.core import Desktop, Maxwell2d
+
+    progress("正在连接 AEDT 并检查工程中的 Design 类型…")
+    desktop = Desktop(
+        version=config.aedt_version,
+        non_graphical=config.non_graphical,
+        new_desktop=bool(config.non_graphical),
+        close_on_exit=False,
+    )
+    try:
+        project_path = config.project_path.resolve()
+        if project_path.stem in desktop.project_list:
+            project = desktop.active_project(project_path.stem)
+        else:
+            project = desktop.odesktop.OpenProject(str(project_path))
+        if not project:
+            raise RuntimeError(f"无法打开 AEDT 工程：{project_path}")
+        loaded_path = Path(project.GetPath()) / f"{project.GetName()}.aedt"
+        if loaded_path.resolve() != project_path:
+            raise ValueError(f"当前 AEDT 已打开另一路径下的同名工程：{loaded_path}\n请选择对应工程文件。")
+        types = {
+            name: desktop.design_type(project.GetName(), name)
+            for name in desktop.design_list(project.GetName())
+        }
+        if require_circuit:
+            if config.circuit_design not in types:
+                raise ValueError(f"工程中不存在 Maxwell Circuit Design：{config.circuit_design}")
+            if types[config.circuit_design] != "Maxwell Circuit":
+                raise ValueError(f"{config.circuit_design} 不是 Maxwell Circuit Design。")
+        design_name = resolve_maxwell2d_design(types, config.maxwell_design)
+        if design_name != config.maxwell_design:
+            progress(f"已自动识别 Maxwell2D 模型：{design_name}")
+        return Maxwell2d(
+            project=str(project_path),
+            design=design_name,
+            version=config.aedt_version,
+            non_graphical=config.non_graphical,
+            new_desktop=False,
+            aedt_process_id=desktop.aedt_process_id,
+            close_on_exit=False,
+        )
+    except BaseException:
+        _release_aedt(desktop, non_graphical=config.non_graphical)
+        raise
+
+
 def build_circuit(config: GUIConfig, progress) -> dict[str, Any]:
     """Open Maxwell, create/assign the external circuit, save, and release."""
     if build_accelerator_external_circuit is None or AcceleratorCircuitOptions is None:
@@ -133,20 +181,7 @@ def build_circuit(config: GUIConfig, progress) -> dict[str, Any]:
     primary_error: BaseException | None = None
     try:
         progress("正在导入 PyAEDT…")
-        from ansys.aedt.core import Maxwell2d
-
-        progress("正在连接/启动 AEDT，并打开 Maxwell2D Design…")
-        # Graphical mode intentionally uses new_desktop=False so this builder can
-        # attach to the AEDT instance left open by the geometry builder.  In
-        # headless mode an isolated process is safer and is closed on completion.
-        app = Maxwell2d(
-            project=str(config.project_path),
-            design=config.maxwell_design,
-            version=config.aedt_version,
-            non_graphical=config.non_graphical,
-            new_desktop=bool(config.non_graphical),
-            close_on_exit=False,
-        )
+        app = _connect_maxwell2d(config, progress)
 
         options = AcceleratorCircuitOptions(
             circuit_design=config.circuit_design,
@@ -201,6 +236,8 @@ def build_circuit(config: GUIConfig, progress) -> dict[str, Any]:
             app.save_project()
 
         return {
+            "maxwell_design": app.design_name,
+            "circuit_design": config.circuit_design,
             "winding_names": [getattr(x, "name", str(x)) for x in result.windings],
             "topology": result.topology,
             "switch_count": len(result.switches),
@@ -246,17 +283,9 @@ def sync_external_circuit_parameters(config: GUIConfig, progress) -> dict[str, A
     primary_error: BaseException | None = None
     try:
         progress("正在导入 PyAEDT…")
-        from ansys.aedt.core import Maxwell2d, MaxwellCircuit
+        from ansys.aedt.core import MaxwellCircuit
 
-        progress("正在连接/启动 AEDT，并打开 Maxwell2D Design…")
-        app = Maxwell2d(
-            project=str(config.project_path),
-            design=config.maxwell_design,
-            version=config.aedt_version,
-            non_graphical=config.non_graphical,
-            new_desktop=bool(config.non_graphical),
-            close_on_exit=False,
-        )
+        app = _connect_maxwell2d(config, progress, require_circuit=True)
         ensure_initial_position_variables(
             app,
             mode=config.initial_position_mode,
@@ -270,6 +299,7 @@ def sync_external_circuit_parameters(config: GUIConfig, progress) -> dict[str, A
             version=config.aedt_version,
             non_graphical=config.non_graphical,
             new_desktop=False,
+            aedt_process_id=app.desktop_class.aedt_process_id,
             close_on_exit=False,
         )
         if circuit.design_type != "Maxwell Circuit":
@@ -286,6 +316,8 @@ def sync_external_circuit_parameters(config: GUIConfig, progress) -> dict[str, A
         except TypeError:
             app.save_project()
         return {
+            "maxwell_design": app.design_name,
+            "circuit_design": config.circuit_design,
             "parameter_count": len(mapping),
             "parameters": list(mapping.keys()),
             "netlist_path": str(netlist),
@@ -404,10 +436,10 @@ class CircuitBuilderGUI:
         ttk.Entry(general, textvariable=self.project_path, width=76).grid(row=0, column=1, sticky="ew", padx=6)
         ttk.Button(general, text="浏览…", command=self._browse_project).grid(row=0, column=2)
 
-        ttk.Label(general, text="Maxwell2D Design").grid(row=1, column=0, sticky="w", pady=5)
+        ttk.Label(general, text="Maxwell2D Design（留空自动识别）").grid(row=1, column=0, sticky="w", pady=5)
         ttk.Entry(general, textvariable=self.maxwell_design, width=32).grid(row=1, column=1, sticky="w", padx=6)
 
-        ttk.Label(general, text="新建 Maxwell Circuit Design").grid(row=2, column=0, sticky="w", pady=5)
+        ttk.Label(general, text="Maxwell Circuit Design").grid(row=2, column=0, sticky="w", pady=5)
         ttk.Entry(general, textvariable=self.circuit_design, width=32).grid(row=2, column=1, sticky="w", padx=6)
 
         ttk.Label(general, text="电路拓扑").grid(row=3, column=0, sticky="w", pady=5)
@@ -519,8 +551,8 @@ class CircuitBuilderGUI:
             raise ValueError("工程文件必须是 .aedt。")
         maxwell_design = self.maxwell_design.get().strip()
         circuit_design = self.circuit_design.get().strip()
-        if not maxwell_design or not circuit_design:
-            raise ValueError("Maxwell Design 与 Circuit Design 名称不能为空。")
+        if not circuit_design:
+            raise ValueError("Maxwell Circuit Design 名称不能为空。")
         version = self.aedt_version.get().strip() or None
         topology_label = self.topology_display.get().strip()
         topology = self.topology_by_label.get(topology_label)
@@ -685,6 +717,7 @@ class CircuitBuilderGUI:
                     )
                     return
                 elif kind == "sync_done":
+                    self.maxwell_design.set(payload["maxwell_design"])
                     self.progress.stop()
                     self.build_button.configure(state="normal")
                     self.sync_button.configure(state="normal")
@@ -697,13 +730,15 @@ class CircuitBuilderGUI:
                     )
                     messagebox.showinfo(
                         "Parameter Values 同步完成",
-                        f"已重新导出并导入 {self.circuit_design.get()}，将 {payload['parameter_count']} 个 External Circuit 参数映射为同名项目全局变量。\n"
+                        f"Maxwell2D 模型：{payload['maxwell_design']}\n"
+                        f"已重新导出并导入 {payload['circuit_design']}，将 {payload['parameter_count']} 个 External Circuit 参数映射为同名项目全局变量。\n"
                         f"Netlist：{payload['netlist_path']}\n\n"
                         f"映射：{preview}",
                         parent=self.root,
                     )
                     return
                 elif kind == "done":
+                    self.maxwell_design.set(payload["maxwell_design"])
                     self.progress.stop()
                     self.build_button.configure(state="normal")
                     self.sync_button.configure(state="normal")

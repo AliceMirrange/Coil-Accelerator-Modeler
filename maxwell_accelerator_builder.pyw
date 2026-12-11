@@ -48,7 +48,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = SCRIPT_DIR / "default.ini"
 LOG_DIR = SCRIPT_DIR / "logs"
 GUI_FONT_FAMILY = "Microsoft YaHei UI"
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.1.3"
 WINDOW_TITLE = f"Coil Accelerator Modeler {APP_VERSION}"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))

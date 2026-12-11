@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Mapping
 
 from .si import normalize_aedt_scalar, verify_aedt_supported_real_variables
 
@@ -21,13 +21,19 @@ def validate_initial_position_mode(mode: str) -> str:
     return mode
 
 
-def initial_position_variable(mode: str) -> str:
+def _existing_name(variables: Mapping[str, Any], name: str) -> str:
+    """AEDT variable names are case-insensitive, but Python dictionary keys are not."""
+    return next((key for key in variables if key.casefold() == name.casefold()), name)
+
+
+def initial_position_variable(mode: str, variables: Mapping[str, Any] | None = None) -> str:
     validate_initial_position_mode(mode)
-    return (
+    name = (
         PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE
         if mode == INITIAL_POSITION_NORMALIZED
         else PROJECTILE_INITIAL_Z_VARIABLE
     )
+    return _existing_name(variables or {}, name)
 
 
 def initial_position_default(mode: str) -> str:
@@ -83,10 +89,16 @@ def initial_position_updates(
     absolute_default: str = PROJECTILE_INITIAL_Z_DEFAULT,
 ) -> dict[str, str]:
     """Preserve explicit values and synchronize the effective offset's mode."""
-    updates = initial_position_variables(mode, coil_length_prefix, absolute_variable, absolute_default)
+    defaults = initial_position_variables(mode, coil_length_prefix, absolute_variable, absolute_default)
     available = app.variable_manager.variables
-    ratio = PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE
-    name = initial_position_expression(mode, coil_length_prefix, absolute_variable)
+    ratio = _existing_name(available, PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE)
+    name = _existing_name(available, initial_position_expression(mode, coil_length_prefix, absolute_variable))
+    updates = {ratio: defaults[PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE]}
+    length = _existing_name(available, f"${coil_length_prefix}_1")
+    updates[name] = (
+        f"{ratio}*{length}" if mode == INITIAL_POSITION_NORMALIZED
+        else defaults[initial_position_expression(mode, coil_length_prefix, absolute_variable)]
+    )
     if mode == INITIAL_POSITION_NORMALIZED:
         validate_normalized_initial_position(app, coil_length_prefix, allow_missing_ratio=True)
     if ratio in available:
@@ -111,8 +123,9 @@ def validate_normalized_initial_position(
 ) -> None:
     """Reject invalid ratios before writing a circuit or an optimization setup."""
     initial_position_expression(INITIAL_POSITION_NORMALIZED, coil_length_prefix)
-    ratio = PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE
-    length = f"${coil_length_prefix}_1"
+    available = app.variable_manager.variables
+    ratio = _existing_name(available, PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE)
+    length = _existing_name(available, f"${coil_length_prefix}_1")
     names = [length]
     if not allow_missing_ratio or ratio in app.variable_manager.variables:
         names.append(ratio)

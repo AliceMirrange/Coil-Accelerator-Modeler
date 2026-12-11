@@ -121,6 +121,31 @@ class MaxwellCircuitToolkitError(RuntimeError):
     """Raised when a Maxwell Circuit operation cannot be completed."""
 
 
+def resolve_maxwell2d_design(design_types: Mapping[str, str], requested: str) -> str:
+    """Select an existing Maxwell 2D design without creating a new design.
+
+    An explicit model name wins. A missing or mistyped name can be resolved
+    only when the project has exactly one Maxwell 2D model.
+    """
+    candidates = [name for name, kind in design_types.items() if kind == "Maxwell 2D"]
+    if requested in candidates:
+        return requested
+    if len(candidates) == 1:
+        return candidates[0]
+    if requested in design_types:
+        description = f"“{requested}”的类型是 {design_types[requested]}，不是 Maxwell 2D。"
+    elif requested:
+        description = f"未找到 Maxwell2D Design“{requested}”。"
+    else:
+        description = "未指定 Maxwell2D Design。"
+    if not candidates:
+        raise ValueError(description + "\n工程中没有 Maxwell 2D 模型。")
+    raise ValueError(
+        description + "\n工程包含多个 Maxwell 2D 模型，请在 Maxwell2D Design 输入框中选择："
+        + "、".join(candidates)
+    )
+
+
 def _report(progress: Progress, message: str) -> None:
     if progress is not None:
         try:

@@ -1,11 +1,21 @@
 Maxwell Circuit 电路生成器
 ================================
-版本：1.1.2
+版本：1.1.3
 
 入口：maxwell_accelerator_builder.pyw 的“External Circuit 生成器”页
 配置：default.ini
 拓扑：支持单路Boost、奇偶Boost与薄膜电容+模拟SCR；Circuit 页为单层布局，拓扑下拉框与工程选项位于同一页面。
 SW_V4、VPWL/VPULSE 与位置变量回退参数只在 default.ini 中编辑，GUI 不再显示这些子标签页。
+
+模型与电路名称（v1.1.3）
+-----------------------
+Maxwell2D Design 应填写几何模型的名称，例如 Plate_LV1。
+Maxwell Circuit Design 填写电路的名称，例如 AcceleratorExternalCircuit。
+两者是工程中的不同 Design。Maxwell2D 名称留空或填错时，程序会读取 Design
+类型；若工程只有一个 Maxwell2D 模型则自动选中，并在任务完成后回填名称。
+有多个 Maxwell2D 模型时，请从错误提示列出的名称中明确填写一个模型名。
+旧工程中 $proj_initZ_norm 等初始位置变量即使大小写不同，也会沿用已有名称
+与数值，避免重复创建变量。
 
 Python 环境与键盘导航（v1.1.2）
 --------------------------------

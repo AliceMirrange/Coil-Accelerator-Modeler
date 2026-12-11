@@ -1289,6 +1289,8 @@ class Maxwell2DToolkit:
                 initial_position_mode=initial_position_mode,
             )
 
+        available = self.app.variable_manager.variables
+        initial_variable = initial_position_variable(initial_position_mode, available)
         required = (
             center_names
             + factor_names
@@ -1305,7 +1307,6 @@ class Maxwell2DToolkit:
                 else []
             )
         )
-        available = self.app.variable_manager.variables
         missing = [variable for variable in required if variable not in available]
         if missing:
             raise ValueError("Missing project variables required by Optimetrics: " + ", ".join(missing))
@@ -1393,10 +1394,11 @@ class Maxwell2DToolkit:
             f"create Optimetrics setup {name!r}",
         )
         setup.auto_update = False
-        inactive_initial_variable = (
-            PROJECTILE_INITIAL_Z_VARIABLE
+        inactive_initial_variable = initial_position_variable(
+            INITIAL_POSITION_ABSOLUTE
             if initial_position_mode == INITIAL_POSITION_NORMALIZED
-            else PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE
+            else INITIAL_POSITION_NORMALIZED,
+            available,
         )
         if inactive_initial_variable in available:
             _require_true(
