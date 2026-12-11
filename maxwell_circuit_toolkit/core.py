@@ -23,14 +23,16 @@ import re
 
 from maxwell2d_toolkit.si import (
     normalize_aedt_scalar,
+    refresh_aedt_variable_manager,
     verify_aedt_supported_real_variables,
 )
 from maxwell2d_toolkit.initial_position import (
     INITIAL_POSITION_ABSOLUTE,
     INITIAL_POSITION_NORMALIZED,
-    PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE,
-    PROJECTILE_INITIAL_Z_NORMALIZED_DEFAULT,
+    PROJECTILE_INITIAL_Z_VARIABLE,
+    PROJECTILE_INITIAL_Z_DEFAULT,
     initial_position_expression,
+    initial_position_updates,
     projectile_move_vector,
     projectile_move_reminder,
     validate_normalized_initial_position,
@@ -92,8 +94,6 @@ _DEFAULT_DIODE_PARAMETERS = {
 TOPOLOGY_SINGLE_BOOST = "single_boost"
 TOPOLOGY_ODD_EVEN_BOOST = "odd_even_boost"
 TOPOLOGY_FILM_CAPACITOR_SCR = "film_capacitor_scr"
-PROJECTILE_INITIAL_Z_VARIABLE = "$proj_initZ"
-PROJECTILE_INITIAL_Z_DEFAULT = "0mm"
 SCR_HOLD_PULSE_WIDTH = "1e9mm"
 PROJECTILE_MOVE_VECTOR = projectile_move_vector()
 PROJECTILE_MOVE_REMINDER = projectile_move_reminder()
@@ -240,6 +240,7 @@ def set_global_variables_low_level(
             f"Batch project-variable ChangeProperty failed: {exc}"
         ) from exc
 
+    refresh_aedt_variable_manager(app)
     if verify:
         after = set(project.GetVariables() or [])
         missing = [name for name in requested_names if name not in after]
@@ -474,6 +475,23 @@ def ensure_projectile_initial_z_variable(
         app, create, overwrite_existing=False, verify=verify
     )
     return create
+
+
+def ensure_initial_position_variables(
+    app: Any,
+    *,
+    mode: str = INITIAL_POSITION_ABSOLUTE,
+    coil_length_prefix: str = "coil_Len",
+    variable_name: str = PROJECTILE_INITIAL_Z_VARIABLE,
+    fallback_value: str = PROJECTILE_INITIAL_Z_DEFAULT,
+    verify: bool = True,
+) -> dict[str, str]:
+    """Create both initial-position variables and apply the selected mode."""
+    updates = initial_position_updates(app, mode, coil_length_prefix, variable_name, fallback_value)
+    set_global_variables_low_level(app, updates, overwrite_existing=True, verify=verify)
+    if mode == INITIAL_POSITION_NORMALIZED:
+        validate_normalized_initial_position(app, coil_length_prefix)
+    return updates
 
 
 def _component_name(component: Any) -> str:
@@ -2129,22 +2147,13 @@ def build_accelerator_external_circuit(
     """
     opt = options or AcceleratorCircuitOptions()
     topology_display_name(opt.topology)  # validate early
-    initial_position_expression(
-        opt.initial_position_mode, opt.coil_length_prefix, opt.projectile_initial_z_variable
+    initial_variables = ensure_initial_position_variables(
+        maxwell_app,
+        mode=opt.initial_position_mode,
+        coil_length_prefix=opt.coil_length_prefix,
+        variable_name=opt.projectile_initial_z_variable,
+        fallback_value=opt.fallback_projectile_initial_z,
     )
-    if opt.initial_position_mode == INITIAL_POSITION_NORMALIZED:
-        initial_variables = {}
-        if PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE not in get_project_variable_names(maxwell_app):
-            initial_variables[PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE] = PROJECTILE_INITIAL_Z_NORMALIZED_DEFAULT
-            set_global_variables_low_level(maxwell_app, initial_variables, overwrite_existing=False, verify=True)
-        validate_normalized_initial_position(maxwell_app, opt.coil_length_prefix)
-    else:
-        initial_variables = ensure_projectile_initial_z_variable(
-            maxwell_app,
-            variable_name=opt.projectile_initial_z_variable,
-            fallback_value=opt.fallback_projectile_initial_z,
-            verify=True,
-        )
 
     _report(progress, "正在由 External Windings 创建 Maxwell Circuit Design…")
     circuit = create_external_circuit_design(

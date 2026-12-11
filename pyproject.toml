@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "maxwell2d-pyaedt-toolkit"
-version = "1.1.1"
+version = "1.1.2"
 description = "Reusable Maxwell 2D and Maxwell Circuit helpers for straight electromagnetic accelerator modeling"
 requires-python = ">=3.10"
 

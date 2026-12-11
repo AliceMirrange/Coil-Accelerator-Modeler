@@ -25,16 +25,21 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from configparser import ConfigParser
+import argparse
+import json
 import math
 import os
 import re
+import subprocess
 import sys
+import tempfile
+import time
 import traceback
 import threading
 import queue
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 
 sys.dont_write_bytecode = True
 
@@ -43,7 +48,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = SCRIPT_DIR / "default.ini"
 LOG_DIR = SCRIPT_DIR / "logs"
 GUI_FONT_FAMILY = "Microsoft YaHei UI"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 WINDOW_TITLE = f"Coil Accelerator Modeler {APP_VERSION}"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -200,9 +205,9 @@ def initial_project_path(
     return path if path.is_absolute() else Path(base_dir) / path
 
 
-def save_last_project_path(project_path: str | Path, path: str | Path = CONFIG_PATH) -> None:
+def save_gui_setting(option: str, value: str | Path, path: str | Path = CONFIG_PATH) -> None:
     config_path = Path(path)
-    value = str(project_path).strip().replace("\r", "").replace("\n", "")
+    value = str(value).strip().replace("\r", "").replace("\n", "")
     lines = config_path.read_text(encoding="utf-8").splitlines(keepends=True)
     section_start = next(
         (index for index, line in enumerate(lines) if line.strip().casefold() == "[gui_defaults]"),
@@ -210,7 +215,7 @@ def save_last_project_path(project_path: str | Path, path: str | Path = CONFIG_P
     )
     if section_start is None:
         ending = "" if not lines or lines[-1].endswith(("\n", "\r")) else "\n"
-        lines.extend([ending, "[gui_defaults]\n", f"last_project_path = {value}\n"])
+        lines.extend([ending, "[gui_defaults]\n", f"{option} = {value}\n"])
     else:
         section_end = next(
             (index for index in range(section_start + 1, len(lines)) if lines[index].lstrip().startswith("[")),
@@ -220,16 +225,20 @@ def save_last_project_path(project_path: str | Path, path: str | Path = CONFIG_P
             (
                 index
                 for index in range(section_start + 1, section_end)
-                if lines[index].partition("=")[0].strip().casefold() == "last_project_path"
+                if lines[index].partition("=")[0].strip().casefold() == option.casefold()
             ),
             None,
         )
         if option_index is None:
-            lines.insert(section_end, f"last_project_path = {value}\n")
+            lines.insert(section_end, f"{option} = {value}\n")
         else:
             newline = "\r\n" if lines[option_index].endswith("\r\n") else "\n"
-            lines[option_index] = f"last_project_path = {value}{newline}"
+            lines[option_index] = f"{option} = {value}{newline}"
     config_path.write_text("".join(lines), encoding="utf-8")
+
+
+def save_last_project_path(project_path: str | Path, path: str | Path = CONFIG_PATH) -> None:
+    save_gui_setting("last_project_path", project_path, path)
 
 
 def get_log_path(filename: str) -> Path:
@@ -248,8 +257,7 @@ try:
     from maxwell2d_toolkit.initial_position import (
         INITIAL_POSITION_ABSOLUTE,
         INITIAL_POSITION_NORMALIZED,
-        initial_position_default,
-        initial_position_variable,
+        initial_position_variables,
         validate_initial_position_mode,
     )
 except Exception as _toolkit_import_error:  # handled cleanly by main()
@@ -482,7 +490,7 @@ def build_project_variable_map(config: BuildConfig) -> dict[str, str]:
             f"({fill_i}*{length_i}*({outer_i}-{di_ref}))"
         )
 
-    variables[initial_position_variable(config.initial_position_mode)] = initial_position_default(config.initial_position_mode)
+    variables.update(initial_position_variables(config.initial_position_mode, p.length))
     return variables
 
 
@@ -1002,8 +1010,47 @@ class AcceleratorBuilderGUI:
             )
 
         self._update_row_states()
-        self.status.set(f"已生成 {n} 级线圈参数表。")
+        for widget in self.table.winfo_children():
+            if isinstance(widget, ttk.Entry):
+                for key in ("Up", "Down", "Left", "Right"):
+                    widget.bind(f"<{key}>", self._navigate_parameter)
+                widget.bind("<FocusIn>", self._scroll_parameter_into_view)
+        self.status.set(f"已生成 {n} 级线圈参数表。方向键可切换参数框。")
         return True
+
+    def _navigate_parameter(self, event: tk.Event) -> str | None:
+        # Preserve Shift/Ctrl + arrow shortcuts for editing the current value.
+        if event.state & 0x0005:
+            return None
+        row_step, column_step = {
+            "Up": (-1, 0), "Down": (1, 0), "Left": (0, -1), "Right": (0, 1),
+        }[event.keysym]
+        position = event.widget.grid_info()
+        row, column = int(position["row"]), int(position["column"])
+        row += row_step
+        column += column_step
+        while 1 <= row <= len(self.rows) and 1 <= column <= 7:
+            for widget in self.table.grid_slaves(row=row, column=column):
+                if isinstance(widget, ttk.Entry) and not widget.instate(["disabled"]):
+                    widget.focus_set()
+                    widget.icursor(tk.END)
+                    widget.selection_range(0, tk.END)
+                    return "break"
+            row += row_step
+            column += column_step
+        return "break"
+
+    def _scroll_parameter_into_view(self, event: tk.Event) -> None:
+        self.canvas.update_idletasks()
+        top = event.widget.winfo_y()
+        bottom = top + event.widget.winfo_height()
+        visible_top = self.canvas.canvasy(0)
+        visible_height = self.canvas.winfo_height()
+        table_height = max(1, self.table.winfo_height())
+        if top < visible_top:
+            self.canvas.yview_moveto(max(0, top - 4) / table_height)
+        elif bottom > visible_top + visible_height:
+            self.canvas.yview_moveto((bottom - visible_height + 4) / table_height)
 
     def _update_row_states(self) -> None:
         common_inner = self.inner_mode.get() == "common"
@@ -1447,8 +1494,175 @@ class AcceleratorBuilderGUI:
         )
 
 
-def main() -> None:
+class PythonEnvironmentSelector:
+    def __init__(
+        self,
+        root: tk.Tk,
+        notebook: ttk.Notebook,
+        model_gui: AcceleratorBuilderGUI,
+        circuit_gui: Any,
+        *,
+        config_path: str | Path = CONFIG_PATH,
+    ) -> None:
+        self.root = root
+        self.notebook = notebook
+        self.model_gui = model_gui
+        self.circuit_gui = circuit_gui
+        self.config_path = Path(config_path)
+        selected = model_gui.settings.get("gui_defaults", "python_executable", fallback="").strip()
+        self.executable = tk.StringVar(value=selected or sys.executable)
+
+        frame = ttk.LabelFrame(root, text="Python 环境", padding=(10, 6))
+        frame.pack(fill="x", padx=10, pady=(8, 0), before=notebook)
+        ttk.Entry(frame, textvariable=self.executable).grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        ttk.Button(frame, text="浏览…", command=self._browse).grid(row=0, column=1, padx=(0, 8))
+        ttk.Button(frame, text="应用并重启", command=self.apply_environment).grid(row=0, column=2)
+        ttk.Label(frame, text=f"当前运行环境：{sys.executable}").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(4, 0)
+        )
+        frame.columnconfigure(0, weight=1)
+
+    def _browse(self) -> None:
+        current = Path(self.executable.get().strip().strip('"'))
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="选择 Python 环境的解释器",
+            initialdir=str(current.parent if current.parent.is_dir() else Path(sys.executable).parent),
+            filetypes=[("Python 解释器", "python*.exe"), ("所有文件", "*.*")],
+        )
+        if path:
+            self.executable.set(path)
+
+    @staticmethod
+    def _variable_values(owner: Any) -> dict[str, Any]:
+        return {
+            name: value.get()
+            for name, value in vars(owner).items()
+            if isinstance(value, tk.Variable) and name != "status"
+        }
+
+    @staticmethod
+    def _restore_variables(owner: Any, values: dict[str, Any]) -> None:
+        for name, value in values.items():
+            variable = getattr(owner, name, None)
+            if isinstance(variable, tk.Variable):
+                variable.set(value)
+
+    def _session_state(self) -> dict[str, Any]:
+        return {
+            "model": self._variable_values(self.model_gui),
+            "circuit": self._variable_values(self.circuit_gui),
+            "rows": [self._variable_values(row) for row in self.model_gui.rows],
+            "tab": self.notebook.index(self.notebook.select()),
+            "geometry": self.root.geometry(),
+            "scroll": self.model_gui.canvas.yview()[0],
+        }
+
+    def restore_session(self, state: dict[str, Any]) -> None:
+        self._restore_variables(self.model_gui, state["model"])
+        self._restore_variables(self.circuit_gui, state["circuit"])
+        # The count field may contain an edit that has not yet rebuilt the table.
+        count_text = self.model_gui.coil_count.get()
+        self.model_gui.coil_count.set(str(len(state["rows"])))
+        self.model_gui._rebuild_rows()
+        self.model_gui.coil_count.set(count_text)
+        for row, values in zip(self.model_gui.rows, state["rows"]):
+            self._restore_variables(row, values)
+        self.model_gui._update_row_states()
+        self.model_gui._update_optimization_state()
+        self.notebook.select(state["tab"])
+        self.root.geometry(state["geometry"])
+        self.root.update_idletasks()
+        self.model_gui.canvas.yview_moveto(state["scroll"])
+        self.executable.set(sys.executable)
+
+    def apply_environment(self) -> None:
+        workers = (self.model_gui._build_thread, self.circuit_gui.worker)
+        if any(worker is not None and worker.is_alive() for worker in workers):
+            messagebox.showinfo("任务运行中", "请等待当前任务完成后再切换 Python 环境。", parent=self.root)
+            return
+
+        state_path = None
+        output = None
+        try:
+            selected = self.executable.get().strip().strip('"')
+            if not selected:
+                raise ValueError("请选择 Python 环境的解释器文件。")
+            executable = Path(os.path.expandvars(os.path.expanduser(selected))).absolute()
+            if not executable.is_file():
+                raise FileNotFoundError(f"找不到 Python 解释器：{executable}")
+            if executable == Path(sys.executable).absolute():
+                save_gui_setting("python_executable", sys.executable, self.config_path)
+                self.executable.set(sys.executable)
+                return
+
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".json", prefix="coil-modeler-session-", delete=False
+            ) as state_file:
+                state_path = Path(state_file.name)
+                json.dump(self._session_state(), state_file, ensure_ascii=False)
+            environment = os.environ.copy()
+            if sys.platform.startswith("win"):
+                prefix = executable.parent
+                if prefix.name.casefold() == "scripts":
+                    prefix = prefix.parent
+                environment["PATH"] = os.pathsep.join(
+                    (str(executable.parent), str(prefix / "Scripts"), str(prefix / "Library" / "bin"),
+                     environment.get("PATH", ""))
+                )
+            output = tempfile.TemporaryFile()
+            process = subprocess.Popen(
+                [str(executable), "-E", "-B", str(SCRIPT_DIR / "maxwell_accelerator_builder.pyw"),
+                 "--restart-state", str(state_path)],
+                cwd=str(SCRIPT_DIR),
+                env=environment,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform.startswith("win") else 0,
+            )
+        except Exception as exc:
+            if state_path is not None:
+                state_path.unlink(missing_ok=True)
+            if output is not None:
+                output.close()
+            messagebox.showerror("Python 环境切换失败", str(exc), parent=self.root)
+            return
+
+        self.root.withdraw()
+        self._poll_restart(process, state_path, output, time.monotonic() + 30)
+
+    def _poll_restart(
+        self, process: subprocess.Popen, state_path: Path, output: BinaryIO, deadline: float
+    ) -> None:
+        exit_code = process.poll()
+        # The new GUI removes the state file only after restoring and saving its environment.
+        if exit_code is None and not state_path.exists():
+            output.close()
+            self.root.destroy()
+            return
+        if exit_code is None and time.monotonic() < deadline:
+            self.root.after(100, self._poll_restart, process, state_path, output, deadline)
+            return
+
+        if exit_code is None:
+            process.kill()
+            process.wait(timeout=5)
+        output.seek(0)
+        details = output.read().decode("utf-8", errors="replace")[-4000:]
+        output.close()
+        state_path.unlink(missing_ok=True)
+        self.root.deiconify()
+        messagebox.showerror(
+            "Python 环境切换失败",
+            "所选环境未能启动界面。请使用 Python 3.10+，并确保该环境包含 tkinter。\n\n"
+            + (details or "启动超时或解释器已退出。"),
+            parent=self.root,
+        )
+
+
+def main(restart_state_path: Path | None = None) -> None:
     root = tk.Tk()
+    root.withdraw()
     try:
         # Native Windows appearance where available.
         if sys.platform.startswith("win"):
@@ -1472,7 +1686,7 @@ def main() -> None:
         notebook.add(circuit_page, text="External Circuit 生成器")
 
         model_gui = AcceleratorBuilderGUI(model_page, settings=settings, manage_window=False)
-        CircuitBuilderGUI(
+        circuit_gui = CircuitBuilderGUI(
             circuit_page,
             settings=settings,
             config_path=CONFIG_PATH,
@@ -1485,10 +1699,21 @@ def main() -> None:
             initial_position_mode=model_gui.initial_position_mode,
             manage_window=False,
         )
+        environment_selector = PythonEnvironmentSelector(root, notebook, model_gui, circuit_gui)
+        if restart_state_path is not None:
+            state = json.loads(restart_state_path.read_text(encoding="utf-8"))
+            environment_selector.restore_session(state)
+            save_gui_setting("python_executable", sys.executable)
         root.protocol(
             "WM_DELETE_WINDOW",
             lambda: (save_last_project_path(model_gui.project_path.get()), root.destroy()),
         )
+        root.deiconify()
+        root.update_idletasks()
+        if restart_state_path is not None:
+            restart_state_path.unlink()
+        elif environment_selector.executable.get() != sys.executable:
+            root.after_idle(environment_selector.apply_environment)
         root.mainloop()
     except Exception:
         log_path = get_log_path("linear_accelerator_builder_error.log")
@@ -1496,12 +1721,15 @@ def main() -> None:
             log_path.write_text(traceback.format_exc(), encoding="utf-8")
         except Exception:
             pass
-        try:
-            messagebox.showerror("启动失败", f"程序启动失败。\n错误日志：{log_path}")
-        except Exception:
-            pass
+        if restart_state_path is None:
+            try:
+                messagebox.showerror("启动失败", f"程序启动失败。\n错误日志：{log_path}")
+            except Exception:
+                pass
         raise
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=WINDOW_TITLE)
+    parser.add_argument("--restart-state", type=Path, help=argparse.SUPPRESS)
+    main(parser.parse_args().restart_state)

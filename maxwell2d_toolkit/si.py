@@ -201,6 +201,13 @@ def normalize_aedt_scalar(value: Real | str, quantity: str) -> str:
     return format_si_number(number * scale)
 
 
+def refresh_aedt_variable_manager(app: Any) -> None:
+    """Discard PyAEDT's cached variable types after native property changes."""
+    manager = getattr(app, "_variable_manager", None)
+    if manager is not None:
+        app._variable_manager = type(manager)(app)
+
+
 def verify_aedt_supported_real_variables(
     app: Any,
     names: Iterable[str],

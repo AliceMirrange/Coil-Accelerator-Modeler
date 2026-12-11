@@ -23,6 +23,7 @@ from maxwell2d_toolkit.initial_position import (
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 
 try:
+    from maxwell_circuit_toolkit.core import ensure_initial_position_variables
     from maxwell_circuit_toolkit import (
         AcceleratorCircuitOptions,
         PROJECTILE_MOVE_VECTOR,
@@ -38,6 +39,7 @@ except Exception as exc:  # shown in GUI instead of crashing a .pyw silently
     AcceleratorCircuitOptions = None  # type: ignore[assignment]
     build_accelerator_external_circuit = None  # type: ignore[assignment]
     refresh_external_circuit_project_variables = None  # type: ignore[assignment]
+    ensure_initial_position_variables = None  # type: ignore[assignment]
     PROJECTILE_MOVE_REMINDER = (
         "\u5728\u7ed8\u5236\u5b8c\u52a8\u5b50\u540e\uff0c\u6cbfZ+\u65b9\u5411\u6267\u884cMove\u64cd\u4f5c\uff0c"
         "Moving Vector\u4e3a(0,0,$proj_initZ)"
@@ -254,6 +256,11 @@ def sync_external_circuit_parameters(config: GUIConfig, progress) -> dict[str, A
             non_graphical=config.non_graphical,
             new_desktop=bool(config.non_graphical),
             close_on_exit=False,
+        )
+        ensure_initial_position_variables(
+            app,
+            mode=config.initial_position_mode,
+            coil_length_prefix=config.coil_length_prefix,
         )
         if config.circuit_design not in app.design_list:
             raise ValueError(f"工程中不存在 Maxwell Circuit Design：{config.circuit_design}")

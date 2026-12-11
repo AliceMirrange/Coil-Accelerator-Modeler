@@ -30,8 +30,10 @@ import logging
 from .initial_position import (
     INITIAL_POSITION_ABSOLUTE,
     INITIAL_POSITION_NORMALIZED,
+    PROJECTILE_INITIAL_Z_VARIABLE,
+    PROJECTILE_INITIAL_Z_DEFAULT,
     PROJECTILE_INITIAL_Z_NORMALIZED_VARIABLE,
-    initial_position_default,
+    initial_position_updates,
     initial_position_variable,
     validate_normalized_initial_position,
 )
@@ -39,6 +41,7 @@ from .si import (
     format_aedt_value_from_si,
     format_si_number,
     normalize_aedt_scalar,
+    refresh_aedt_variable_manager,
     verify_aedt_supported_real_variables,
 )
 
@@ -51,8 +54,6 @@ COPPER_DENSITY_KG_M3 = 8960
 ALUMINUM_DENSITY_KG_M3 = 2700
 CAPACITOR_ENERGY_DENSITY_VARIABLE = "$capacitor_energy_density"
 DEVICE_WEIGHT_VARIABLE = "$device_weight"
-PROJECTILE_INITIAL_Z_VARIABLE = "$proj_initZ"
-PROJECTILE_INITIAL_Z_DEFAULT = "0mm"
 ACCELERATOR_POSITION_CALCULATION = "Moving1.Position"
 ACCELERATOR_POSITION_LIMIT_MM = 200
 
@@ -362,6 +363,8 @@ def _set_global_variables_low_level(
         require_project_prefix=True,
         verify=verify,
     )
+    if name_to_value:
+        refresh_aedt_variable_manager(Mxw2d)
 
 
 # Public aliases for scripts/skills that should not depend on private names.
@@ -1081,11 +1084,10 @@ class Maxwell2DToolkit:
             else [f"${inner_diameter_prefix}_{index}" for index in range(1, stage_count + 1)]
         )
 
-        initial_variable = initial_position_variable(initial_position_mode)
-        foundation: dict[str, Scalar] = {}
+        foundation: dict[str, Scalar] = initial_position_updates(
+            self.app, initial_position_mode, coil_length_prefix
+        )
         position_on_expressions: dict[str, Scalar] = {}
-        if initial_variable not in available:
-            foundation[initial_variable] = initial_position_default(initial_position_mode)
         for index in range(1, stage_count + 1):
             center = center_names[index - 1]
             foundation[center] = f"{z_start_names[index - 1]}+{length_names[index - 1]}/2"
@@ -1307,6 +1309,12 @@ class Maxwell2DToolkit:
         missing = [variable for variable in required if variable not in available]
         if missing:
             raise ValueError("Missing project variables required by Optimetrics: " + ", ".join(missing))
+        if not prepare_variables:
+            self.set_global_variables(
+                initial_position_updates(self.app, initial_position_mode, coil_length_prefix),
+                verify=True,
+            )
+            available = self.app.variable_manager.variables
         evaluated = self.verify_supported_real_variables(required)
         if initial_position_mode == INITIAL_POSITION_NORMALIZED:
             validate_normalized_initial_position(self.app, coil_length_prefix)

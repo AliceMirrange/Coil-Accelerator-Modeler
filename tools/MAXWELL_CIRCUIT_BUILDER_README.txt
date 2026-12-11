@@ -1,11 +1,27 @@
 Maxwell Circuit 电路生成器
 ================================
-版本：1.1.1
+版本：1.1.2
 
 入口：maxwell_accelerator_builder.pyw 的“External Circuit 生成器”页
 配置：default.ini
 拓扑：支持单路Boost、奇偶Boost与薄膜电容+模拟SCR；Circuit 页为单层布局，拓扑下拉框与工程选项位于同一页面。
 SW_V4、VPWL/VPULSE 与位置变量回退参数只在 default.ini 中编辑，GUI 不再显示这些子标签页。
+
+Python 环境与键盘导航（v1.1.2）
+--------------------------------
+在主窗口顶部浏览选择目标 Python 环境的 python.exe 或 pythonw.exe，点击“应用并重启”。
+所选环境应包含 tkinter，并已安装建模所需的 PyAEDT。切换会保留两页已填写的参数、参数表和当前标签页。
+成功切换后，解释器路径保存到 default.ini 的 python_executable，下次启动自动沿用。
+线圈参数表可使用上下左右方向键切换输入框，自动跳过禁用项并滚动到目标位置。
+Tab 继续用于导航，Shift/Ctrl 加方向键可用于编辑当前文本。
+
+初始位置（v1.1.2）
+------------------
+Moving Vector 始终填写 0,0,$proj_initZ。建立 Maxwell2D 模型时，程序已预先添加 $proj_initZ_Norm 和 $proj_initZ。
+绝对初始位置模式默认 $proj_initZ=0。归一化模式令 $proj_initZ=$proj_initZ_Norm*$coil_Len_1，归一化系数默认 0。
+若修改 default.ini 的 length 前缀，表达式中的首级长度变量会使用对应前缀。
+从归一化模式切回绝对模式时，$proj_initZ 重置为 0。后续手动填写的显式绝对位置会保留。
+生成 Circuit、导出同步或准备 Optimetrics 时，程序会同步所选初始位置模式。
 
 默认工程文件：
 E:/Ansys/Maxwell/LinearAcceleratorGenerator/LinearAccelerator_20260807_205932.aedt
