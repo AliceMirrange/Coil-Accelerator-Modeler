@@ -296,6 +296,8 @@ def build_circuit(config: GUIConfig, progress) -> dict[str, Any]:
             "pulse_shunt_resistor_count": len(result.pulse_shunt_resistors),
             "storage_capacitor_count": len(result.storage_capacitors),
             "storage_esr_resistor_count": len(result.storage_esr_resistors),
+            "capacitor_voltage_probe_count": len(result.capacitor_voltage_probes),
+            "control_voltage_probe_count": len(result.control_voltage_probes),
             "last_resistor_count": len(result.return_resistors),
             "ground_count": len(result.grounds),
             "created_variables": dict(result.created_variables),
@@ -800,6 +802,8 @@ class CircuitBuilderGUI:
                     shunt_count = int(payload.get("pulse_shunt_resistor_count", 0))
                     storage_cap_count = int(payload.get("storage_capacitor_count", 0))
                     storage_esr_count = int(payload.get("storage_esr_resistor_count", 0))
+                    capacitor_probe_count = int(payload.get("capacitor_voltage_probe_count", 0))
+                    control_probe_count = int(payload.get("control_voltage_probe_count", 0))
                     last_resistor_count = int(payload.get("last_resistor_count", 0))
                     created = payload["created_variables"]
                     topology_label = topology_display_name(str(payload.get("topology", "single_boost")))
@@ -819,6 +823,8 @@ class CircuitBuilderGUI:
                         f"位置电压源并联电阻：{shunt_count}（{self.pulse_shunt_resistance.get()}）\n"
                         f"储能电容：{storage_cap_count}（C=${self.capacitance_prefix}_n，IC=${self.initial_voltage_variable}）\n"
                         f"储能电容ESR：{storage_esr_count}（R=${self.esr_prefix}_n）\n"
+                        f"电容电压探针 VC_n：{capacitor_probe_count}\n"
+                        f"控制电压探针 CTRL_n：{control_probe_count}\n"
                         f"末级二极管返回电阻：{last_resistor_count}（R=${self.last_resistance_variable}）\n"
                         f"共享开关模型：{self.switch_model_name.get()}\n"
                         f"共享二极管模型：{self.diode_model_name.get() if diode_count else '未使用'}\n"

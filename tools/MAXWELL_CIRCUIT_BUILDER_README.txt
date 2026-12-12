@@ -1,11 +1,21 @@
 Maxwell Circuit 电路生成器
 ================================
-版本：1.1.4
+版本：1.1.5
 
 入口：maxwell_accelerator_builder.pyw 的“External Circuit 生成器”页
 配置：default.ini
 拓扑：支持单路Boost、奇偶Boost与薄膜电容+模拟SCR；Circuit 页为单层布局，拓扑下拉框与工程选项位于同一页面。
 SW_V4、VPWL/VPULSE 与位置变量回退参数只在 default.ini 中编辑，GUI 不再显示这些子标签页。
+
+电压探针
+--------
+生成 Circuit 时，三种拓扑都会为每级添加两个 VoltmeterG：
+  VC_n   -> 第 n 级储能电容的正极 n1
+  CTRL_n -> 第 n 级控制信号源（VPWL 或 VPULSE）的正极 n1
+探针为单端对地测量，原生输入脚为 n2，参考地由元件内部提供。
+元件 Name 分别为 VC_1、VC_2、…和 CTRL_1、CTRL_2、…；Maxwell 自动添加
+原生前缀 I，所以图中的 LabelID 与导出网表名称为 IVC_1、ICTRL_1 等。
+重新生成电路后生效，完成提示会列出两类探针的数量。
 
 连接已有工程
 ------------

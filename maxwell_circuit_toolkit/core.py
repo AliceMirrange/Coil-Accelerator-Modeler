@@ -724,6 +724,8 @@ VPULSE_POSITIVE_PIN = "n1"
 VPULSE_NEGATIVE_PIN = "n2"
 VPWL_POSITIVE_PIN = "n1"
 VPWL_NEGATIVE_PIN = "n2"
+# Probes:VoltmeterG exposes one native terminal, n2; the other is grounded.
+VOLTMETER_G_INPUT_PIN = "n2"
 
 # Cap's initial voltage is V(n1)-V(n2): n1 is positive, n2 is negative.
 # Rotate 270 degrees so positive n1 is above negative n2. Pin identities,
@@ -1049,6 +1051,49 @@ def create_resistor(
         raise MaxwellCircuitToolkitError(f"Failed to create resistor {name!r}.")
     set_component_parameter(resistor, ("R", "Resistance"), value)
     return resistor
+
+
+def create_grounded_voltmeter(
+    circuit: Any,
+    *,
+    name: str,
+    location: Sequence[float],
+) -> Any:
+    """Create a named VoltmeterG, including its exported Name property.
+
+    The library adds the I prefix to LabelID and netlist names, so VC_1
+    appears as IVC_1, matching Maxwell's native probe naming convention.
+    """
+    probe = circuit.modeler.schematic.create_component(
+        name=name,
+        component_library="Probes",
+        component_name="VoltmeterG",
+        location=list(location),
+        angle=0,
+    )
+    if not probe:
+        raise MaxwellCircuitToolkitError(f"Failed to create VoltmeterG {name!r}.")
+    set_component_parameter(probe, "Name", name, allow_new_key=False)
+    return probe
+
+
+def _add_stage_voltage_probes(
+    circuit: Any,
+    stage_index: int,
+    capacitor: Any,
+    control_source: Any,
+) -> tuple[Any, Any]:
+    """Branch voltage probes from the capacitor and control-source positives."""
+    cap_x, cap_y = _native_pin_xy_in_schematic_units(circuit, capacitor, CAPACITOR_POSITIVE_PIN)
+    ctrl_x, ctrl_y = _native_pin_xy_in_schematic_units(circuit, control_source, VPULSE_POSITIVE_PIN)
+    vc = create_grounded_voltmeter(circuit, name=f"VC_{stage_index}", location=[cap_x - 300, cap_y + 700])
+    ctrl = create_grounded_voltmeter(
+        circuit, name=f"CTRL_{stage_index}", location=[ctrl_x - 300, ctrl_y + 200]
+    )
+    wire_component_pins(circuit, capacitor, CAPACITOR_POSITIVE_PIN, vc, VOLTMETER_G_INPUT_PIN)
+    # VPWL and VPULSE both expose their positive terminal as native n1.
+    wire_component_pins(circuit, control_source, VPULSE_POSITIVE_PIN, ctrl, VOLTMETER_G_INPUT_PIN)
+    return vc, ctrl
 
 
 def create_storage_capacitor(
@@ -1670,6 +1715,8 @@ class AcceleratorCircuitResult:
     diode_model: Any | None = None
     created_variables: dict[str, str] = field(default_factory=dict)
     netlist_path: Path | None = None
+    capacitor_voltage_probes: list[Any] = field(default_factory=list)
+    control_voltage_probes: list[Any] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -2287,6 +2334,16 @@ def build_accelerator_external_circuit(
         return_resistors, switch_model, diode_model,
     ) = placement(circuit, windings, stage_indices, opt, progress)
 
+    _report(progress, "正在添加各级 VC_n 和 CTRL_n 电压探针…")
+    capacitor_voltage_probes: list[Any] = []
+    control_voltage_probes: list[Any] = []
+    for index, capacitor, source in zip(stage_indices, storage_capacitors, pulses):
+        vc, ctrl = _add_stage_voltage_probes(
+            circuit, index, capacitor, source,
+        )
+        capacitor_voltage_probes.append(vc)
+        control_voltage_probes.append(ctrl)
+
     if netlist_path is None:
         project_file = Path(str(getattr(maxwell_app, "project_file", "external_circuit.aedt")))
         netlist_path = project_file.with_name(
@@ -2327,4 +2384,6 @@ def build_accelerator_external_circuit(
         diode_model=diode_model,
         created_variables=created_variables,
         netlist_path=assigned_path,
+        capacitor_voltage_probes=capacitor_voltage_probes,
+        control_voltage_probes=control_voltage_probes,
     )
