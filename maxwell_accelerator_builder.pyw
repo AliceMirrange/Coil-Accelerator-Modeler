@@ -48,7 +48,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = SCRIPT_DIR / "default.ini"
 LOG_DIR = SCRIPT_DIR / "logs"
 GUI_FONT_FAMILY = "Microsoft YaHei UI"
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.1.4"
 WINDOW_TITLE = f"Coil Accelerator Modeler {APP_VERSION}"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -115,7 +115,6 @@ REQUIRED_OPTIONS = {
     "vpwl": ("fall_delta", "end_position"),
     "diode": ("model_name",),
 }
-EMPTY_OPTIONS = {("gui_defaults", "last_project_path"), ("gui_defaults", "aedt_version")}
 
 
 def configure_gui_fonts(root: tk.Misc) -> None:
@@ -138,42 +137,41 @@ def load_builder_settings(path: str | Path = CONFIG_PATH) -> ConfigParser:
         for section, options in REQUIRED_OPTIONS.items()
         for option in options
         if not parser.has_option(section, option)
-        or ((section, option) not in EMPTY_OPTIONS and not parser.get(section, option).strip())
     ]
     if missing:
-        raise ValueError("Missing or empty INI options: " + ", ".join(missing))
+        raise ValueError("Missing INI options: " + ", ".join(missing))
 
     prefixes = dict(parser.items("variable_prefixes"))
-    invalid = [value for value in prefixes.values() if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value)]
+    invalid = [value for value in prefixes.values() if value and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value)]
     if invalid:
         raise ValueError("Invalid variable prefixes in INI: " + ", ".join(invalid))
-    folded = [value.casefold() for value in prefixes.values()]
+    folded = [value.casefold() for value in prefixes.values() if value]
     if len(folded) != len(set(folded)):
         raise ValueError("Variable prefixes in INI must be unique")
 
     gui = parser["gui_defaults"]
     if not parser.has_option("gui_defaults", "initial_position_mode"):
         gui["initial_position_mode"] = "absolute"
-    if gui["initial_position_mode"] not in {"absolute", "normalized"}:
+    if gui["initial_position_mode"] and gui["initial_position_mode"] not in {"absolute", "normalized"}:
         raise ValueError("gui_defaults.initial_position_mode must be absolute or normalized")
-    if gui["inner_mode"] not in {"common", "independent"}:
+    if gui["inner_mode"] and gui["inner_mode"] not in {"common", "independent"}:
         raise ValueError("gui_defaults.inner_mode must be common or independent")
-    if gui["gap_mode"] not in {"common", "independent"}:
+    if gui["gap_mode"] and gui["gap_mode"] not in {"common", "independent"}:
         raise ValueError("gui_defaults.gap_mode must be common or independent")
-    if gui["position_mode"] not in {"reluctance", "induction"}:
+    if gui["position_mode"] and gui["position_mode"] not in {"reluctance", "induction"}:
         raise ValueError("gui_defaults.position_mode must be reluctance or induction")
-    if gui["coil_material"] not in {"铜", "铝"}:
+    if gui["coil_material"] and gui["coil_material"] not in {"铜", "铝"}:
         raise ValueError("gui_defaults.coil_material must be 铜 or 铝")
-    if int(gui["coil_count"]) < 1:
+    if gui["coil_count"] and int(gui["coil_count"]) < 1:
         raise ValueError("gui_defaults.coil_count must be positive")
-    gui.getboolean("non_graphical")
-    gui.getboolean("delete_existing_circuit")
-    gui.getboolean("material_weight_optimization")
-    if float(gui["capacitor_energy_density_j_per_g"]) <= 0:
+    for option in ("non_graphical", "delete_existing_circuit", "material_weight_optimization"):
+        if gui[option]:
+            gui.getboolean(option)
+    if gui["capacitor_energy_density_j_per_g"] and float(gui["capacitor_energy_density_j_per_g"]) <= 0:
         raise ValueError("gui_defaults.capacitor_energy_density_j_per_g must be positive")
 
     topology = parser.get("circuit", "topology").strip()
-    if topology not in {"single_boost", "odd_even_boost", "film_capacitor_scr"}:
+    if topology and topology not in {"single_boost", "odd_even_boost", "film_capacitor_scr"}:
         raise ValueError(
             "circuit.topology must be single_boost, odd_even_boost, or "
             "film_capacitor_scr"
@@ -194,15 +192,13 @@ def initial_project_path(
     *,
     base_dir: str | Path = SCRIPT_DIR,
     now: datetime | None = None,
-) -> Path:
+) -> Path | str:
+    """Return the configured path; a blank INI entry stays blank in the GUI."""
     gui = settings["gui_defaults"]
     previous = gui["last_project_path"].strip()
     if previous:
         return Path(os.path.expandvars(os.path.expanduser(previous)))
-    timestamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
-    filename = gui["project_filename"].format(timestamp=timestamp)
-    path = Path(os.path.expandvars(os.path.expanduser(filename)))
-    return path if path.is_absolute() else Path(base_dir) / path
+    return ""
 
 
 def save_gui_setting(option: str, value: str | Path, path: str | Path = CONFIG_PATH) -> None:
@@ -759,7 +755,9 @@ class AcceleratorBuilderGUI:
         self.project_path = tk.StringVar(value=str(initial_project_path(self.settings)))
         self.design_name = tk.StringVar(value=defaults["maxwell_design"])
         self.aedt_version = tk.StringVar(value=defaults["aedt_version"])
-        self.non_graphical = tk.BooleanVar(value=defaults.getboolean("non_graphical"))
+        self.non_graphical = tk.BooleanVar(
+            value=defaults.getboolean("non_graphical") if defaults["non_graphical"] else False
+        )
         self.coil_count = tk.StringVar(value=defaults["coil_count"])
 
         self.inner_mode = tk.StringVar(value=defaults["inner_mode"])
@@ -767,7 +765,7 @@ class AcceleratorBuilderGUI:
         self.position_mode = tk.StringVar(value=defaults["position_mode"])
         self.initial_position_mode = tk.StringVar(value=defaults.get("initial_position_mode", "absolute"))
         self.material_weight_optimization = tk.BooleanVar(
-            value=defaults.getboolean("material_weight_optimization")
+            value=defaults.getboolean("material_weight_optimization") if defaults["material_weight_optimization"] else False
         )
         self.capacitor_energy_density = tk.StringVar(
             value=defaults["capacitor_energy_density_j_per_g"]
@@ -792,7 +790,8 @@ class AcceleratorBuilderGUI:
         self._build_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
 
         self._build_ui()
-        self._rebuild_rows()
+        if self.coil_count.get().strip():
+            self._rebuild_rows()
 
     def _build_ui(self) -> None:
         self.model_tab = ttk.Frame(self.root)
@@ -1510,7 +1509,7 @@ class PythonEnvironmentSelector:
         self.circuit_gui = circuit_gui
         self.config_path = Path(config_path)
         selected = model_gui.settings.get("gui_defaults", "python_executable", fallback="").strip()
-        self.executable = tk.StringVar(value=selected or sys.executable)
+        self.executable = tk.StringVar(value=selected)
 
         frame = ttk.LabelFrame(root, text="Python 环境", padding=(10, 6))
         frame.pack(fill="x", padx=10, pady=(8, 0), before=notebook)
@@ -1563,8 +1562,13 @@ class PythonEnvironmentSelector:
         self._restore_variables(self.circuit_gui, state["circuit"])
         # The count field may contain an edit that has not yet rebuilt the table.
         count_text = self.model_gui.coil_count.get()
-        self.model_gui.coil_count.set(str(len(state["rows"])))
-        self.model_gui._rebuild_rows()
+        if state["rows"]:
+            self.model_gui.coil_count.set(str(len(state["rows"])))
+            self.model_gui._rebuild_rows()
+        else:
+            for child in self.model_gui.table.winfo_children():
+                child.destroy()
+            self.model_gui.rows.clear()
         self.model_gui.coil_count.set(count_text)
         for row, values in zip(self.model_gui.rows, state["rows"]):
             self._restore_variables(row, values)
@@ -1712,7 +1716,7 @@ def main(restart_state_path: Path | None = None) -> None:
         root.update_idletasks()
         if restart_state_path is not None:
             restart_state_path.unlink()
-        elif environment_selector.executable.get() != sys.executable:
+        elif environment_selector.executable.get() and environment_selector.executable.get() != sys.executable:
             root.after_idle(environment_selector.apply_environment)
         root.mainloop()
     except Exception:

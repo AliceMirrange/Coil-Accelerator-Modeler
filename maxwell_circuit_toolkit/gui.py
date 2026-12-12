@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import queue
 import os
+import re
 import threading
 import traceback
 from configparser import ConfigParser
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -96,6 +96,7 @@ def _release_aedt(app: Any, *, non_graphical: bool) -> None:
     """Release PyAEDT control; close only a headless session."""
     if app is None:
         return
+    non_graphical = bool(non_graphical) and getattr(app, "_circuit_builder_owns_session", True)
     release = getattr(app, "release_desktop", None)
     if release is not None:
         try:
@@ -122,28 +123,72 @@ def _release_aedt(app: Any, *, non_graphical: bool) -> None:
             close()
 
 
+def _project_session(project_path: Path) -> tuple[int, int] | None:
+    """Read the live owner of an AEDT project without changing its lock."""
+    lock_path = Path(str(project_path) + ".lock")
+    if not lock_path.is_file():
+        return None
+    lock_text = lock_path.read_text(encoding="utf-8", errors="replace")
+    match = re.search(r"(?m)^\s*DesktopProcessID\s*=\s*(\d+)", lock_text)
+    if match is None:
+        return None
+    from ansys.aedt.core.generic.general_methods import active_sessions
+
+    process_id = int(match.group(1))
+    sessions = active_sessions()
+    if process_id not in sessions:
+        return None
+    return process_id, max(0, sessions[process_id])
+
+
+def _find_open_project(desktop: Any, project_path: Path) -> Any:
+    """Match by full file path so other projects and names cannot be confused."""
+    for project in desktop.odesktop.GetProjects() or []:
+        loaded_path = Path(project.GetPath()) / f"{project.GetName()}.aedt"
+        if loaded_path.resolve() == project_path:
+            return project
+    return None
+
+
 def _connect_maxwell2d(config: GUIConfig, progress, *, require_circuit: bool = False) -> Any:
     """Inspect the existing project before constructing a typed PyAEDT app."""
     from ansys.aedt.core import Desktop, Maxwell2d
 
-    progress("正在连接 AEDT 并检查工程中的 Design 类型…")
-    desktop = Desktop(
-        version=config.aedt_version,
-        non_graphical=config.non_graphical,
-        new_desktop=bool(config.non_graphical),
-        close_on_exit=False,
-    )
+    project_path = config.project_path.resolve()
+    if not project_path.is_file():
+        raise FileNotFoundError(f"AEDT 工程不存在：{project_path}")
+    owner = _project_session(project_path)
+    options = {
+        "version": config.aedt_version,
+        "non_graphical": config.non_graphical,
+        "new_desktop": bool(config.non_graphical) and owner is None,
+        "close_on_exit": False,
+    }
+    if owner is not None:
+        options.update(aedt_process_id=owner[0], port=owner[1])
+        progress("正在连接已打开目标工程的 AEDT 会话…")
+    else:
+        progress("正在连接 AEDT 并检查工程中的 Design 类型…")
+    desktop = Desktop(**options)
+    desktop._circuit_builder_owns_session = bool(config.non_graphical) and owner is None
     try:
-        project_path = config.project_path.resolve()
-        if project_path.stem in desktop.project_list:
-            project = desktop.active_project(project_path.stem)
-        else:
-            project = desktop.odesktop.OpenProject(str(project_path))
+        if owner is not None and desktop.aedt_process_id != owner[0]:
+            raise RuntimeError("未能连接持有目标工程的 AEDT 会话，请重启建模器后重试。")
+        project = _find_open_project(desktop, project_path)
+        if project is None:
+            previous_errors = list(desktop.odesktop.GetMessages("", "", 2))
+            try:
+                project = desktop.odesktop.OpenProject(str(project_path))
+            except Exception as exc:
+                errors = list(desktop.odesktop.GetMessages("", "", 2))
+                details = "\n".join(errors[len(previous_errors):]) or str(exc)
+                raise RuntimeError(f"无法打开 AEDT 工程：{project_path}\n{details}") from exc
         if not project:
             raise RuntimeError(f"无法打开 AEDT 工程：{project_path}")
         loaded_path = Path(project.GetPath()) / f"{project.GetName()}.aedt"
         if loaded_path.resolve() != project_path:
             raise ValueError(f"当前 AEDT 已打开另一路径下的同名工程：{loaded_path}\n请选择对应工程文件。")
+        progress(f"已连接工程：{project_path}")
         types = {
             name: desktop.design_type(project.GetName(), name)
             for name in desktop.design_list(project.GetName())
@@ -156,7 +201,7 @@ def _connect_maxwell2d(config: GUIConfig, progress, *, require_circuit: bool = F
         design_name = resolve_maxwell2d_design(types, config.maxwell_design)
         if design_name != config.maxwell_design:
             progress(f"已自动识别 Maxwell2D 模型：{design_name}")
-        return Maxwell2d(
+        app = Maxwell2d(
             project=str(project_path),
             design=design_name,
             version=config.aedt_version,
@@ -165,6 +210,8 @@ def _connect_maxwell2d(config: GUIConfig, progress, *, require_circuit: bool = F
             aedt_process_id=desktop.aedt_process_id,
             close_on_exit=False,
         )
+        app._circuit_builder_owns_session = desktop._circuit_builder_owns_session
+        return app
     except BaseException:
         _release_aedt(desktop, non_graphical=config.non_graphical)
         raise
@@ -363,13 +410,16 @@ class CircuitBuilderGUI:
             self.root.minsize(940, 650)
 
         previous_path = defaults["last_project_path"].strip()
-        filename = defaults["project_filename"].format(timestamp=datetime.now().strftime("%Y%m%d_%H%M%S"))
-        self.project_path = project_path or tk.StringVar(value=previous_path or str(SCRIPT_DIR / filename))
+        self.project_path = project_path or tk.StringVar(value=previous_path)
         self.maxwell_design = maxwell_design or tk.StringVar(value=defaults["maxwell_design"])
         self.circuit_design = tk.StringVar(value=defaults["circuit_design"])
         self.aedt_version = aedt_version or tk.StringVar(value=defaults["aedt_version"])
-        self.non_graphical = non_graphical or tk.BooleanVar(value=defaults.getboolean("non_graphical"))
-        self.delete_existing = tk.BooleanVar(value=defaults.getboolean("delete_existing_circuit"))
+        self.non_graphical = non_graphical or tk.BooleanVar(
+            value=defaults.getboolean("non_graphical") if defaults["non_graphical"] else False
+        )
+        self.delete_existing = tk.BooleanVar(
+            value=defaults.getboolean("delete_existing_circuit") if defaults["delete_existing_circuit"] else False
+        )
         self.initial_position_mode = initial_position_mode or tk.StringVar(
             value=defaults.get("initial_position_mode", "absolute")
         )
@@ -379,9 +429,9 @@ class CircuitBuilderGUI:
         self.topology_by_label = {label: key for key, label in topology_pairs}
         topology_key = self.settings.get("circuit", "topology").strip()
         default_label = next((label for key, label in topology_pairs if key == topology_key), None)
-        if default_label is None:
+        if topology_key and default_label is None:
             raise ValueError(f"default.ini 中不支持的电路拓扑：{topology_key}")
-        self.topology_display = tk.StringVar(value=default_label)
+        self.topology_display = tk.StringVar(value=default_label or "")
 
         switch = self.settings["voltage_controlled_switch"]
         pulse = self.settings["vpulse"]
@@ -521,13 +571,13 @@ class CircuitBuilderGUI:
 
     def _update_projectile_move_reminder(self, *_args: Any) -> None:
         self.move_reminder_label.configure(
-            text="重要提示：" + projectile_move_reminder(self.initial_position_mode.get(), self.coil_length_prefix)
+            text="重要提示：" + projectile_move_reminder()
             + "；点击本行复制 Moving Vector",
             wraplength=1000,
         )
 
     def _copy_projectile_move_vector(self, _event: Any = None) -> None:
-        vector = projectile_move_vector(self.initial_position_mode.get(), self.coil_length_prefix)
+        vector = projectile_move_vector()
         self.root.clipboard_clear()
         self.root.clipboard_append(vector)
         self.root.update_idletasks()
