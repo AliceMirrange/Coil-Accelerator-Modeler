@@ -1,6 +1,6 @@
 Maxwell Circuit 电路生成器
 ================================
-版本：1.1.5
+版本：1.1.6
 
 入口：maxwell_accelerator_builder.pyw 的“External Circuit 生成器”页
 配置：default.ini
@@ -78,6 +78,8 @@ $mass_coil 公式长达 635 字节，会导致尾部被误识别为不支持的�
 拆成较短的项目变量。清理仅作用于 SPH 文件，不修改工程中的质量计算变量。
 导入与 Parameter Values 更新后检查 AEDT 新增错误消息；PyAEDT 返回 True
 而 AEDT 报解析错误时，界面显示失败，不再误报成功。
+导入后还会直接查询 Maxwell Design 的 Results/BranchCurrent；生成的每级电流表
+必须能找到 BranchCurrent(VFw_n)。缺少任何一级或没有瞬态分析设置时会明确报错。
 原生手动导出不会经过清理。手动处理现有 SPH 可调用
 prepare_external_circuit_netlist(path)，或使用“导出 Circuit 并同步 Parameter Values”。
 
@@ -151,6 +153,8 @@ Winding / R_coil / DIODE：保持默认 0°。
 原有主二极管 DIODE_n、储能 ESR 与级联接线保持不变。
 薄膜电容+模拟SCR拓扑不添加该支路。重新生成电路后生效，完成提示会列出
 续流二极管 D_Fw_n 与电流表 Fw_n 的数量。
+重建同名 Circuit 时会先重命名旧设计，再创建同名新设计，最后删除旧设计，
+避免 AEDT 2024 R2 的已删除设计名称占用问题。
 
 主回路：
   Winding_n.n2 -> R_coil_n.n1

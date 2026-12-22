@@ -824,7 +824,7 @@ class CircuitBuilderGUI:
                         f"VPULSE：{vpulse_count}\n"
                         f"DIODE：{diode_count}\n"
                         f"储能电容续流二极管 D_Fw_n：{freewheel_diode_count}\n"
-                        f"续流电流表 Fw_n：{freewheel_probe_count}\n"
+                        f"续流电流表 Fw_n：{freewheel_probe_count}（Results/BranchCurrent 已核对）\n"
                         f"线圈串联电阻：{resistor_count}（R=${self.coil_resistance_prefix}_n）\n"
                         f"位置电压源并联电阻：{shunt_count}（{self.pulse_shunt_resistance.get()}）\n"
                         f"储能电容：{storage_cap_count}（C=${self.capacitance_prefix}_n，IC=${self.initial_voltage_variable}）\n"

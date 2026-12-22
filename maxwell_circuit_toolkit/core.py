@@ -604,25 +604,51 @@ def create_external_circuit_design(
 ) -> Any:
     """Create a Maxwell Circuit containing all External windings.
 
-    This wraps ``Maxwell2d.create_external_circuit``.  When requested, an
-    existing design with the same name is deleted first so repeated builder
-    runs are deterministic.
+    AEDT 2024 R2 can reserve a deleted Circuit name until the end of the
+    session. Rename the old Circuit before replacement to free its name,
+    then remove the old design only after the new Circuit has been created.
     """
-    if delete_existing:
-        try:
-            design_list = list(getattr(maxwell_app, "design_list", []) or [])
-            if circuit_design in design_list:
-                maxwell_app.delete_design(circuit_design)
-        except Exception as exc:
+    project = _script_object(maxwell_app, "_oproject", "oproject")
+    designs = {
+        str(design.GetName()).rsplit(";", 1)[-1]: design
+        for design in project.GetDesigns() or []
+    }
+    previous = designs.get(circuit_design)
+    backup_name = None
+    if previous is not None:
+        if not delete_existing:
+            raise MaxwellCircuitToolkitError(f"Circuit design {circuit_design!r} already exists.")
+        if previous.GetDesignType() != "Maxwell Circuit":
             raise MaxwellCircuitToolkitError(
-                f"Could not delete existing circuit design {circuit_design!r}: {exc}"
-            ) from exc
-    circuit = maxwell_app.create_external_circuit(circuit_design=circuit_design)
+                f"Cannot replace {circuit_design!r}: it is not a Maxwell Circuit design."
+            )
+        backup_name = f"{circuit_design}__replaced"
+        suffix = 1
+        while backup_name in designs:
+            backup_name = f"{circuit_design}__replaced_{suffix}"
+            suffix += 1
+        previous.RenameDesignInstance(circuit_design, backup_name)
+        project.SetActiveDesign(maxwell_app.design_name)
+    try:
+        circuit = maxwell_app.create_external_circuit(circuit_design=circuit_design)
+    except Exception:
+        if backup_name is not None:
+            current_names = {
+                str(design.GetName()).rsplit(";", 1)[-1]
+                for design in project.GetDesigns() or []
+            }
+            if circuit_design not in current_names:
+                previous.RenameDesignInstance(backup_name, circuit_design)
+        raise
     if not circuit:
+        if backup_name is not None:
+            previous.RenameDesignInstance(backup_name, circuit_design)
         raise MaxwellCircuitToolkitError(
             "Maxwell2d.create_external_circuit() failed. Ensure all requested windings "
             "are Type=External and the Maxwell design is Transient."
         )
+    if backup_name is not None:
+        project.DeleteDesign(backup_name)
     return circuit
 
 
@@ -1636,6 +1662,7 @@ def export_and_assign_external_circuit(
     *,
     circuit_design: str,
     netlist_path: str | Path,
+    expected_current_probes: Sequence[str] = (),
 ) -> Path:
     """Export Maxwell Circuit to ``.sph`` and assign it to the Maxwell design."""
     path = Path(netlist_path)
@@ -1652,6 +1679,9 @@ def export_and_assign_external_circuit(
         maxwell_app,
         netlist_file_path=str(path),
         schematic_design_name=circuit_design,
+    )
+    verify_external_circuit_branch_currents(
+        maxwell_app, path, expected_sources=expected_current_probes
     )
     return path
 
@@ -1765,6 +1795,48 @@ def _edit_external_circuit_checked(maxwell_app: Any, **kwargs: Any) -> None:
         raise MaxwellCircuitToolkitError("Maxwell2d.edit_external_circuit() failed.")
 
 
+def verify_external_circuit_branch_currents(
+    maxwell_app: Any, netlist_path: str | Path, *, expected_sources: Sequence[str] = ()
+) -> list[str]:
+    """Require each SPH current probe to appear in Maxwell Results.
+
+    Query the Maxwell model's ReportSetup, not the schematic and not cached
+    solution traces. This also works before solving the transient setup.
+    """
+    text = Path(netlist_path).read_text(encoding="utf-8-sig")
+    sources = set(expected_sources)
+    for line in text.splitlines():
+        if re.match(r"\s*\.PRINT\s+TRAN\s+PROBE\b", line, re.IGNORECASE):
+            sources.update(re.findall(r"\bI\(\s*([^()\s]+)\s*\)", line, re.IGNORECASE))
+    expected = [f"BranchCurrent({source})" for source in sorted(sources, key=natural_winding_key)]
+    if not expected:
+        return []
+    solution = getattr(maxwell_app, "nominal_adaptive", None)
+    if not solution:
+        raise MaxwellCircuitToolkitError(
+            "Cannot verify BranchCurrent in Maxwell Results: no transient analysis setup exists."
+        )
+    try:
+        design = _script_object(maxwell_app, "_odesign", "odesign")
+        report = design.GetModule("ReportSetup")
+        quantities = list(report.GetAllQuantities(
+            "Transient", "Rectangular Plot", solution, "", "BranchCurrent"
+        ) or [])
+    except Exception as exc:
+        raise MaxwellCircuitToolkitError(
+            "Could not query BranchCurrent from Maxwell Results after importing the SPH."
+        ) from exc
+    available = {str(quantity).casefold() for quantity in quantities}
+    missing = [quantity for quantity in expected if quantity.casefold() not in available]
+    if missing:
+        raise MaxwellCircuitToolkitError(
+            "External Circuit import is incomplete: Maxwell Results is missing "
+            + ", ".join(missing)
+            + "."
+        )
+    return expected
+
+
 def project_variables_referenced_by_netlist(netlist_path: str | Path) -> list[str]:
     """Return project/global variable tokens referenced by an exported ``.sph``.
 
@@ -1839,6 +1911,7 @@ def refresh_external_circuit_project_variables(
     mapping = mirror_external_circuit_project_variables(
         maxwell_app, circuit_design=circuit_design, netlist_path=path
     )
+    verify_external_circuit_branch_currents(maxwell_app, path)
     return path, mapping
 
 
@@ -2548,6 +2621,7 @@ def build_accelerator_external_circuit(
         circuit,
         circuit_design=opt.circuit_design,
         netlist_path=netlist_path,
+        expected_current_probes=[f"VFw_{index}" for index in stage_indices] if freewheel_current_probes else (),
     )
 
     try:
