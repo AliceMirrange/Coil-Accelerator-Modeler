@@ -1,10 +1,10 @@
 Maxwell Circuit 电路生成器
 ================================
-版本：2.0.0
+版本 2.0.1
 
 入口：maxwell_accelerator_builder.pyw 的“External Circuit 生成器”页
 配置：default.ini
-拓扑：支持单路Boost、奇偶Boost与薄膜电容+模拟SCR；Circuit 页为单层布局，拓扑下拉框与工程选项位于同一页面。
+单路 Boost 和奇偶 Boost 都可勾选“Boost 使用流控 SCR（SW_I4）”。默认沿用原压控开关。
 选择薄膜电容+模拟SCR (SW_I4) 后可直接填写门极时长并选择是否启用各级续流支路。
 
 电压探针
@@ -149,7 +149,8 @@ Winding / R_coil / DIODE：保持默认 0°。
   Fw_n.n1（正端）-> 独立 Ground
 电流表的 Name 固定为 Fw_n，编号沿用线圈级号。电流表正端直接接地，
 不得接到电容负极、ESR 上端或其他级的开关节点。
-续流支路位于电容右侧，二极管阴极向上，电流表正端向下；级间距为 3200 mil。
+续流支路位于电容右侧，二极管阴极向上，电流表正端向下。
+普通 Boost 级间距为 2900 mil，增加 SCR 后为 3600 mil。薄膜电容级间距为 3300 mil。
 二极管直接以 90°、电流表直接以 180° 创建，避免旋转前临时引脚吸附到控制回路。
 原有主二极管 DIODE_n、储能 ESR 与级联接线保持不变。
 薄膜电容+模拟SCR 可选择同样的支路，阴极接 C_film_n 正极。重新生成后，完成提示会列出
@@ -157,13 +158,13 @@ Winding / R_coil / DIODE：保持默认 0°。
 重建同名 Circuit 时会先重命名旧设计，再创建同名新设计，最后删除旧设计，
 避免 AEDT 2024 R2 的已删除设计名称占用问题。
 
-主回路：
+普通 Boost 的主回路
   Winding_n.n2 -> R_coil_n.n1
   R_coil_n.n2   -> DIODE_n.n1
   R_coil_n.n2   -> SW_n.n1
   SW_n.n2       -> Ground
 
-控制回路：
+普通 Boost 的控制回路
   VPULSE_n.n1 -> SW_n.n3       source+ / control+
   SW_n.n4     -> Ground         control-
   VPULSE_n.n2 -> Ground         source-
@@ -211,11 +212,11 @@ Ground / GPort
 Ground 是 GPort@... schematic port，原生 GetComponentPins() 可返回空。
 仅 Ground 使用 PyAEDT component.pins[0] 提供的唯一 synthetic pin。
 
-Boost 的 VPULSE 参数
---------------------
+未勾选 SCR 时的 Boost 位置源默认值
+----------------------------------
 Type = POS
 V1   = 0V
-V2   = 1.25*$V
+V2   = 1.2*$V
 Tr   = 0
 Tf   = 0
 Td   = $POSon_1（第一级）或 $POSon_n-$proj_initZ（第二级起）
@@ -223,8 +224,8 @@ Pw   = $POSdur_n
 Period 默认 = 1e9mm
 
 第一级改用 Type=POS 的 VPWL，四个点为：
-  T1=$POSon_1, V1=1.25*$V
-  T2=$POSdur_1, V2=1.25*$V
+  T1=$POSon_1, V1=1.2*$V
+  T2=$POSdur_1, V2=1.2*$V
   T3=$POSdur_1+0.01mm, V3=0V
   T4=1e9mm, V4=0V
 第一级 $POSon_1=-1000mm，不优化。
@@ -250,53 +251,74 @@ Period 默认 = 1e9mm
 同步修改动子的 Move 向量。程序不会自动重写用户已经绘制的动子或 Move 历史。
 Optimetrics 只启用所选初始位置变量；归一化范围为无单位的 Min=0、Max=1。
 
-薄膜电容+模拟SCR (SW_I4)
-------------------------
-在 External Circuit 生成器里选择此拓扑，输入 SCR 门极脉冲时长（µs），按需勾选
-“每级启用续流二极管和电流表”。点“生成并回写 External Circuit”重建电路。
-“导出 Circuit 并同步 Parameter Values”只会重导已有电路图，不能替代重建。
+流控 SCR 的选择与参数
+----------------------
+在 External Circuit 生成器中选择单路 Boost 或奇偶 Boost，勾选“Boost 使用流控 SCR（SW_I4）”。
+薄膜电容固定使用 SCR。输入门极脉冲时长（µs）后，点“生成并回写 External Circuit”。
+从旧版升级或改变接法、门极时长时需要重建。单独导出已有电路不会替换其中的元件。
 
-default.ini 中的默认值如下。旧配置缺少此节时采用相同默认值。
+default.ini 中的默认值如下。旧配置缺少这些键时采用相同默认值。
 [scr]
+boost_use_scr = false
 gate_width_us = 100
+hold_current = 1.5A
 freewheel = true
 
-勾选时各级增加 Ground -> Fw_n.n1 -> Fw_n.n2 -> D_Fw_n.n1 -> D_Fw_n.n2
--> C_film_n.n1。取消后所有 SCR 级都不装这一对元件。两种 Boost 仍固定启用续流。
-电容反充和钳位状态可用 NodeVoltage(IVC_n) 检查。关闭续流后可能出现显著反压。
+$Ihold 是项目维持电流。生成器只在缺失时创建它，已有的值或表达式会保留。
+如需改变已有工程的维持电流，在项目变量表修改 $Ihold 并同步外电路参数。
+薄膜电容可取消“每级启用续流二极管和电流表”。启用时各级连接如下。
+  Ground -> Fw_n.n1 -> Fw_n.n2 -> D_Fw_n.n1 -> D_Fw_n.n2 -> C_film_n.n1
+两种 Boost 均保留每级续流、线圈电阻、ESR、级联二极管和末级返回电阻。
 
-主回路及保持
-  C_film_n.n1 -> Winding_n -> DIODE_n 正向 -> SW_I4.n1
-  SW_I4.n2 与 n3 相连，Gate_n 电流表负端也接在此节点
-  SW_I4.n4 和 C_film_n.n2 各自接地
-SW_I4 的理想电流控制端检测绕组电流与门极电流之和。主回路不串采样电阻。
-开通阈值 20 A，保持阈值 0.1 A。撤去门极后绕组电流维持导通，电流降至保持
-阈值以下后关断。串联二极管负责反向阻断。这是带滞回的行为模型，未模拟器件
-反向恢复、结温等过程。沿用原薄膜支路，无额外 R_coil、ESR 或末级返回电阻。
+放电与保持
+  薄膜电容    C_film_n.n1 -> Winding_n -> DIODE_n -> SW_n.n1
+  Boost       C_storage_n.n1 -> Winding_n -> R_coil_n -> D_SCR_n -> SW_n.n1
+  Boost 的 DIODE_n 阳极仍接 R_coil_n.n2，阴极仍接下一级储能节点或末级返回电阻。
+  SW_n.n2、SW_n.n3 与 Pickup_n.n2 共用节点。两个流控开关的 n4 分别接地。
 
-位置与定时
-  第一级 Td=$POSon_1，默认 -1000mm，初始已越过门槛。
+每级用两个 SW_I4 分别检测门极电流和维持主电流，主回路不串采样电阻。
+这样可使两个开关各自的开通阈值都高于关断阈值。ScrPickup 按 0.5 A 开通、0.49 A 释放。
+检测开关的导通电阻为 0.6*$V/$Ihold。开通时向主开关的理想检测端提供约 2*$Ihold，
+这股辅助电流不经过储能电容和绕组。主开关的 Ion=1.1*$Ihold，Ioff=$Ihold。
+脉冲结束后，主电流经过 SW_n.n2 和 n3 之间的连接，继续维持主开关导通。
+主电流低于 $Ihold 时关断。串联二极管负责反向阻断。此行为模型不含反向恢复和热效应。
+
+触发与定时
+  第一级 Td=$POSon_1，默认 -1000mm，初始已过触发位置。
   第二级起 Td=$POSon_n-$proj_initZ，沿用绝对或归一化初位。
-  NodeVoltage(ICTRL_n) 为位置电平。测量矩形门极电流请用 BranchCurrent(VGate_n)。
-  监测续流请同时查看 BranchCurrent(VFw_n) 和 Current(Winding_n)。
-VPULSE 的 Type=POS，检测正向过线，0 到 30 V 的阶跃通过定时电容和 1 kΩ 电阻
-驱动辅助 SW_V4。定时电容数值（nF）等于输入的时长（µs）。控制电压从 30 V
-衰减到 30/e V 时停止送流。辅助开关导通电阻 1 mΩ，门极限流电阻 0.999 Ω，
-门极电流约为 30 A。主开关由 SW_I4 独立保持。$POSdur_n 不参与 SCR 定时。
-按单向行程使用，脉冲结束前若反向跨回门槛可能截短脉冲，再次过线可能重触发。
-瞬态步长会影响开关时刻和脉宽。建议每个脉宽至少取 10 到 20 步，缩短步长复核。
-本次实测步长 5 µs。第二级到位后隔一步出现门极电流，再隔一步绕组电流上升。
+  VPULSE 采用 Type=POS，输出从 0 跳变到 1.2*$V。$POSdur_n 不参与 SCR 定时。
+  ScrGateTimer 的 Von=0.8*$V，Voff=(1.2/e)*$V，后者在网表中为 0.44145532940573*$V。
+  1 kΩ 和定时电容构成 RC 定时支路。电容数值（nF）等于门极脉冲时长（µs）。
+  当电压衰减到阶跃幅度的 1/e 时门极开关断开。
+  网表使用 SI 数值。RGate_n = 2*$V-0.001，已扣除 GateSwitch 的 1 mΩ 导通电阻。
+  $V 为 390 V 时，位置源为 468 V，RGate_n 为 779.999 Ω。标称门极电流 0.60 A，
+  比 0.50 A 触发阈值高 20%。电源变量更名时，SCR 表达式跟随配置中的变量名。
 
-Python 调用保留 topology="film_capacitor_scr"，用 scr_gate_width_us 和
-scr_freewheel 配置。旧 scr_hold_pulse_width 和 SCR_HOLD_PULSE_WIDTH 已移除，
-请按实际时间重新指定。直接调用 connect_thin_film_scr_stage 时需要传入定时支路
-和门极探针，推荐改用 build_accelerator_external_circuit。
+按单向行程使用。脉冲结束前若反向跨回门槛可能截短脉冲，再次过线可能重触发。
+瞬态步长影响开关时刻和脉宽。建议每个脉宽至少取 10 到 20 步，缩短步长复核。
+
+可观察的信号
+  NodeVoltage(ICTRL_n) 为位置电平，BranchCurrent(VGate_n) 为门极电流。
+  用 BranchCurrent(VFw_n) 和 Current(Winding_n) 核对续流。NodeVoltage(IVC_n)
+  可观察电容正端对地电压。薄膜电容关闭续流后可能出现反压。Boost 还有级联通道，
+  仅看绕组电流不能判断某一级的门极是否已触发。
+
+Python API
+  两种 Boost 在 AcceleratorCircuitOptions 中使用 boost_use_scr=True。
+  薄膜电容沿用 topology="film_capacitor_scr"，scr_freewheel 仅适用于此拓扑。
+  scr_gate_width_us 和 scr_hold_current 对所有 SCR 接法有效。直接调用
+  connect_thin_film_scr_stage 时需增加 pickup 和 pickup_ground 参数。
+  推荐使用 build_accelerator_external_circuit 完成建模和回写。
 
 实测复现
 在已安装 PyAEDT 和 Maxwell 的机器上，从项目根目录执行以下命令。
   python tools/validate_scr_motion.py --version 2026.1
   python tools/validate_scr_motion.py --version 2026.1 --off
   python tools/validate_scr_motion.py --version 2026.1 --fast --width-us 100
+  python tools/validate_scr_motion.py --version 2026.1 --boost single --bank-v 390
+  python tools/validate_scr_motion.py --version 2026.1 --boost odd-even
+--off 仅用于薄膜电容。默认初速 2 m/s，--fast 时为 4 m/s。--bank-v 可选 100 或 390。
+仿真步长为 5 µs，薄膜电容算例求解到 550 µs，两种 Boost 算例求解到 460 µs。
 每次创建独立的无界面会话，保存含动子和三绕组的 TransientZ 工程、网表与 CSV
 至 tools/temp_tools 下的独立目录。可用 --output 指定输出父目录。算例用于验证
 触发和续流逻辑，线性磁性动子与负载参数不代表实际装置的精度或性能。

@@ -16,6 +16,13 @@ _NUMBER_WITH_UNIT = re.compile(
 # table. Input aliases that are not AEDT tokens have a blank canonical spelling
 # and are emitted as unitless SI values.
 _UNITS = {
+    "current": {
+        "": (1.0, ""),
+        "a": (1.0, "A"),
+        "ma": (1e-3, "mA"),
+        "ua": (1e-6, "uA"),
+        "ka": (1e3, "kA"),
+    },
     "length": {
         "": (1.0, ""),
         "m": (1.0, ""),

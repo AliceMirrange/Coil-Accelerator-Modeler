@@ -22,6 +22,7 @@ from maxwell2d_toolkit.initial_position import (
 )
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
+_DEFAULT_SCR_HOLD_CURRENT = "1.5A"
 
 try:
     from maxwell_circuit_toolkit.core import ensure_initial_position_variables, resolve_maxwell2d_design
@@ -97,6 +98,8 @@ class GUIConfig:
     coil_length_prefix: str = "coil_Len"
     scr_gate_width_us: float = SCR_GATE_WIDTH_US
     scr_freewheel: bool = True
+    boost_use_scr: bool = False
+    scr_hold_current: str = _DEFAULT_SCR_HOLD_CURRENT
 
 
 def _release_aedt(app: Any, *, non_graphical: bool) -> None:
@@ -242,6 +245,8 @@ def build_circuit(config: GUIConfig, progress) -> dict[str, Any]:
             topology=config.topology,
             scr_gate_width_us=config.scr_gate_width_us,
             scr_freewheel=config.scr_freewheel,
+            boost_use_scr=config.boost_use_scr,
+            scr_hold_current=config.scr_hold_current,
             switch_model_name=config.switch_model_name,
             diode_model_name=config.diode_model_name,
             diode_model_parameters=config.diode_model_parameters,
@@ -296,11 +301,13 @@ def build_circuit(config: GUIConfig, progress) -> dict[str, Any]:
             "circuit_design": config.circuit_design,
             "winding_names": [getattr(x, "name", str(x)) for x in result.windings],
             "topology": result.topology,
+            "boost_use_scr": config.boost_use_scr,
             "switch_count": len(result.switches),
             "pulse_count": len(result.pulses),
             "vpwl_count": len(result.vpwl_sources),
             "vpulse_count": len(result.vpulse_sources),
             "diode_count": len(result.diodes),
+            "scr_blocking_diode_count": len(result.scr_blocking_diodes),
             "freewheel_diode_count": len(result.freewheel_diodes),
             "freewheel_current_probe_count": len(result.freewheel_current_probes),
             "gate_current_probe_count": len(result.gate_current_probes),
@@ -447,8 +454,15 @@ class CircuitBuilderGUI:
         if topology_key and default_label is None:
             raise ValueError(f"default.ini 中不支持的电路拓扑：{topology_key}")
         self.topology_display = tk.StringVar(value=default_label or "")
+        boost_scr_setting = self.settings.get("scr", "boost_use_scr", fallback="").strip()
+        self.boost_use_scr = tk.BooleanVar(
+            value=self.settings.getboolean("scr", "boost_use_scr") if boost_scr_setting else False
+        )
         self.scr_gate_width_us = tk.StringVar(
             value=self.settings.get("scr", "gate_width_us", fallback=f"{SCR_GATE_WIDTH_US:g}")
+        )
+        self.scr_hold_current = tk.StringVar(
+            value=self.settings.get("scr", "hold_current", fallback=_DEFAULT_SCR_HOLD_CURRENT)
         )
         freewheel_setting = self.settings.get("scr", "freewheel", fallback="").strip()
         self.scr_freewheel = tk.BooleanVar(
@@ -456,8 +470,6 @@ class CircuitBuilderGUI:
         )
 
         switch = self.settings["voltage_controlled_switch"]
-        pulse = self.settings["vpulse"]
-        pwl = self.settings["vpwl"]
         initial = self.settings["initial_values"]
         prefixes = self.settings["variable_prefixes"]
         self.switch_model_name = tk.StringVar(value=switch["model_name"])
@@ -465,17 +477,19 @@ class CircuitBuilderGUI:
         self.diode_parameters = dict(diode_parameters)
         self.ron = tk.StringVar(value=switch["Ron"])
         self.roff = tk.StringVar(value=switch["Roff"])
-        self.von = tk.StringVar(value=switch["Von"])
-        self.voff = tk.StringVar(value=switch["Voff"])
-
-        self.v1 = tk.StringVar(value=pulse["V1"])
-        self.v2 = tk.StringVar(value=pulse["V2"])
-        self.tr = tk.StringVar(value=pulse["Tr"])
-        self.tf = tk.StringVar(value=pulse["Tf"])
-        self.period = tk.StringVar(value=pulse["Period"])
-        self.vpwl_fall_delta = pwl["fall_delta"].strip()
-        self.vpwl_end_position = pwl["end_position"].strip()
-        self.pulse_shunt_resistance = tk.StringVar(value=pulse["shunt_resistance"])
+        # Only conventional Boost uses these settings. Validate them when selected.
+        self.von = tk.StringVar(value=switch.get("Von", ""))
+        self.voff = tk.StringVar(value=switch.get("Voff", ""))
+        self.v1 = tk.StringVar(value=self.settings.get("vpulse", "V1", fallback=""))
+        self.v2 = tk.StringVar(value=self.settings.get("vpulse", "V2", fallback=""))
+        self.tr = tk.StringVar(value=self.settings.get("vpulse", "Tr", fallback=""))
+        self.tf = tk.StringVar(value=self.settings.get("vpulse", "Tf", fallback=""))
+        self.period = tk.StringVar(value=self.settings.get("vpulse", "Period", fallback=""))
+        self.vpwl_fall_delta = self.settings.get("vpwl", "fall_delta", fallback="").strip()
+        self.vpwl_end_position = self.settings.get("vpwl", "end_position", fallback="").strip()
+        self.pulse_shunt_resistance = tk.StringVar(
+            value=self.settings.get("vpulse", "shunt_resistance", fallback="")
+        )
         self.fallback_pos_on = tk.StringVar(value=initial["pos_on"])
         self.fallback_pos_dur = tk.StringVar(value=initial["pos_dur"])
         self.first_stage_position_on = initial["first_stage_pos_on"].strip()
@@ -498,13 +512,14 @@ class CircuitBuilderGUI:
 
         self._build_ui()
         self.topology_display.trace_add("write", self._update_scr_controls)
+        self.boost_use_scr.trace_add("write", self._update_scr_controls)
         self._update_scr_controls()
         self.initial_position_mode.trace_add("write", self._update_projectile_move_reminder)
         self._update_projectile_move_reminder()
 
     def _build_ui(self) -> None:
-        general = ttk.Frame(self.root, padding=12)
-        general.pack(fill="both", expand=True, padx=10, pady=10)
+        general = ttk.Frame(self.root, padding=(12, 6))
+        general.pack(fill="both", expand=True, padx=10, pady=6)
 
         ttk.Label(general, text="AEDT 工程文件").grid(row=0, column=0, sticky="w", pady=5)
         ttk.Entry(general, textvariable=self.project_path, width=76).grid(row=0, column=1, sticky="ew", padx=6)
@@ -531,6 +546,14 @@ class CircuitBuilderGUI:
         self.scr_gate_width_label.grid(row=0, column=1, padx=(20, 4))
         self.scr_gate_width_entry = ttk.Entry(topology_controls, textvariable=self.scr_gate_width_us, width=12)
         self.scr_gate_width_entry.grid(row=0, column=2)
+        self.boost_use_scr_check = ttk.Checkbutton(
+            topology_controls, text="Boost 使用流控 SCR（SW_I4）", variable=self.boost_use_scr
+        )
+        self.film_scr_note = ttk.Label(topology_controls, text="薄膜电容固定使用流控 SCR")
+        self.scr_hold_current_label = ttk.Label(topology_controls, text="维持电流 $Ihold 缺失时初值")
+        self.scr_hold_current_label.grid(row=1, column=1, padx=(20, 4), pady=(5, 0))
+        self.scr_hold_current_entry = ttk.Entry(topology_controls, textvariable=self.scr_hold_current, width=12)
+        self.scr_hold_current_entry.grid(row=1, column=2, pady=(5, 0))
         self.scr_freewheel_check = ttk.Checkbutton(
             topology_controls, text="每级启用续流二极管和电流表（D_Fw_n、Fw_n）", variable=self.scr_freewheel
         )
@@ -607,15 +630,19 @@ class CircuitBuilderGUI:
 
     def _update_scr_controls(self, *_args: Any) -> None:
         topology = self.topology_by_label.get(self.topology_display.get())
-        is_scr = topology == TOPOLOGY_FILM_CAPACITOR_SCR
-        state = "normal" if is_scr else "disabled"
-        self.scr_gate_width_label.configure(state=state)
-        self.scr_gate_width_entry.configure(state=state)
-        self.scr_freewheel_check.grid_remove()
-        self.boost_freewheel_note.grid_remove()
+        is_film = topology == TOPOLOGY_FILM_CAPACITOR_SCR
+        state = "normal" if topology and (is_film or self.boost_use_scr.get()) else "disabled"
+        for widget in (self.scr_gate_width_label, self.scr_gate_width_entry,
+                       self.scr_hold_current_label, self.scr_hold_current_entry):
+            widget.configure(state=state)
+        for widget in (self.boost_use_scr_check, self.film_scr_note,
+                       self.scr_freewheel_check, self.boost_freewheel_note):
+            widget.grid_remove()
         if topology:
-            control = self.scr_freewheel_check if is_scr else self.boost_freewheel_note
-            control.grid(row=1, column=0, columnspan=3, sticky="w", pady=(5, 0))
+            mode = self.film_scr_note if is_film else self.boost_use_scr_check
+            mode.grid(row=1, column=0, sticky="w", pady=(5, 0))
+            freewheel = self.scr_freewheel_check if is_film else self.boost_freewheel_note
+            freewheel.grid(row=2, column=0, columnspan=3, sticky="w", pady=(5, 0))
 
     def _update_projectile_move_reminder(self, *_args: Any) -> None:
         self.move_reminder_label.configure(
@@ -656,8 +683,11 @@ class CircuitBuilderGUI:
         topology = self.topology_by_label.get(topology_label)
         if topology is None:
             raise ValueError(f"未知电路拓扑：{topology_label}")
+        is_film = topology == TOPOLOGY_FILM_CAPACITOR_SCR
+        boost_use_scr = not is_film and self.boost_use_scr.get()
         gate_width_us = SCR_GATE_WIDTH_US
-        if topology == TOPOLOGY_FILM_CAPACITOR_SCR:
+        hold_current = _DEFAULT_SCR_HOLD_CURRENT
+        if is_film or boost_use_scr:
             message = "SCR 门极脉冲时长必须是大于 0 的有限数值，单位为 µs。"
             try:
                 gate_width_us = float(self.scr_gate_width_us.get().strip())
@@ -665,12 +695,23 @@ class CircuitBuilderGUI:
                 raise ValueError(message) from exc
             if not math.isfinite(gate_width_us) or gate_width_us <= 0:
                 raise ValueError(message)
+            hold_current = self.scr_hold_current.get().strip()
+            if not hold_current:
+                raise ValueError("请填写 $Ihold 缺失时的维持电流初值，例如 1.5A。")
+        else:
+            for label, var in (
+                ("Von", self.von), ("Voff", self.voff),
+                ("V1", self.v1), ("V2", self.v2), ("Tr", self.tr), ("Tf", self.tf),
+                ("Period", self.period), ("VPULSE 并联电阻", self.pulse_shunt_resistance),
+            ):
+                if not var.get().strip():
+                    raise ValueError(f"{label} 不能为空。")
+            if not self.vpwl_fall_delta or not self.vpwl_end_position:
+                raise ValueError("VPWL 的 fall_delta 和 end_position 不能为空。")
         for label, var in (
             ("共享开关模型名称", self.switch_model_name),
             ("共享二极管模型名称", self.diode_model_name),
-            ("Ron", self.ron), ("Roff", self.roff), ("Von", self.von), ("Voff", self.voff),
-            ("V1", self.v1), ("V2", self.v2), ("Tr", self.tr), ("Tf", self.tf),
-            ("Period", self.period), ("VPULSE 并联电阻", self.pulse_shunt_resistance),
+            ("Ron", self.ron), ("Roff", self.roff),
             (f"{self.pos_on_prefix} 回退值", self.fallback_pos_on),
             (f"{self.pos_dur_prefix} 回退值", self.fallback_pos_dur),
             ("$C_n 初值", self.fallback_capacitance),
@@ -679,20 +720,17 @@ class CircuitBuilderGUI:
         ):
             if not var.get().strip():
                 raise ValueError(f"{label} 不能为空。")
-        for label, value in (
-            ("VPWL fall_delta", self.vpwl_fall_delta),
-            ("VPWL end_position", self.vpwl_end_position),
-            ("first_stage_pos_on", self.first_stage_position_on),
-        ):
-            if not value:
-                raise ValueError(f"{label} must not be empty.")
+        if not self.first_stage_position_on:
+            raise ValueError("first_stage_pos_on 不能为空。")
         return GUIConfig(
             project_path=path,
             maxwell_design=maxwell_design,
             circuit_design=circuit_design,
             topology=topology,
             scr_gate_width_us=gate_width_us,
-            scr_freewheel=self.scr_freewheel.get() if topology == TOPOLOGY_FILM_CAPACITOR_SCR else True,
+            scr_freewheel=self.scr_freewheel.get() if is_film else True,
+            boost_use_scr=boost_use_scr,
+            scr_hold_current=hold_current,
             aedt_version=version,
             non_graphical=bool(self.non_graphical.get()),
             delete_existing=bool(self.delete_existing.get()),
@@ -855,11 +893,16 @@ class CircuitBuilderGUI:
                     vpwl_count = int(payload.get("vpwl_count", 0))
                     vpulse_count = int(payload.get("vpulse_count", 0))
                     diode_count = int(payload.get("diode_count", 0))
+                    blocking_count = int(payload.get("scr_blocking_diode_count", 0))
+                    blocking_summary = (
+                        f"SCR 串联阻断二极管 D_SCR_n：{blocking_count}\n" if blocking_count else ""
+                    )
                     freewheel_diode_count = int(payload.get("freewheel_diode_count", 0))
                     freewheel_probe_count = int(payload.get("freewheel_current_probe_count", 0))
                     freewheel_note = "Results/BranchCurrent 已核对" if freewheel_probe_count else "未启用"
                     resistor_count = int(payload.get("resistor_count", 0))
                     shunt_count = int(payload.get("pulse_shunt_resistor_count", 0))
+                    shunt_note = f"（{self.pulse_shunt_resistance.get()}）" if shunt_count else ""
                     storage_cap_count = int(payload.get("storage_capacitor_count", 0))
                     storage_esr_count = int(payload.get("storage_esr_resistor_count", 0))
                     capacitor_probe_count = int(payload.get("capacitor_voltage_probe_count", 0))
@@ -868,9 +911,12 @@ class CircuitBuilderGUI:
                     created = payload["created_variables"]
                     topology = str(payload.get("topology", TOPOLOGY_SINGLE_BOOST))
                     topology_label = topology_display_name(topology)
-                    if topology == TOPOLOGY_FILM_CAPACITOR_SCR:
+                    if payload.get("boost_use_scr"):
+                        topology_label += "（流控 SCR）"
+                    if topology == TOPOLOGY_FILM_CAPACITOR_SCR or payload.get("boost_use_scr"):
                         switch_summary = (
                             f"主开关 SW_I4：{count}\n"
+                            f"维持电流 $Ihold：{created.get('$Ihold', '沿用工程已有值')}\n"
                             f"门极脉冲设定时长：{payload['scr_gate_width_us']:g} µs（SW_V4 定时）\n"
                             f"门极电流表 Gate_n：{payload['gate_current_probe_count']}\n"
                             "求解后在 Results 中查看实际门极电流 BranchCurrent(VGate_n)，n 为级号。\n"
@@ -889,10 +935,11 @@ class CircuitBuilderGUI:
                         f"VPWL：{vpwl_count}\n"
                         f"VPULSE：{vpulse_count}\n"
                         f"DIODE：{diode_count}\n"
+                        f"{blocking_summary}"
                         f"储能电容续流二极管 D_Fw_n：{freewheel_diode_count}\n"
                         f"续流电流表 Fw_n：{freewheel_probe_count}（{freewheel_note}）\n"
                         f"线圈串联电阻：{resistor_count}（R=${self.coil_resistance_prefix}_n）\n"
-                        f"位置电压源并联电阻：{shunt_count}（{self.pulse_shunt_resistance.get()}）\n"
+                        f"位置电压源并联电阻：{shunt_count}{shunt_note}\n"
                         f"储能电容：{storage_cap_count}（C=${self.capacitance_prefix}_n，IC=${self.initial_voltage_variable}）\n"
                         f"储能电容ESR：{storage_esr_count}（R=${self.esr_prefix}_n）\n"
                         f"电容电压探针 VC_n：{capacitor_probe_count}\n"
