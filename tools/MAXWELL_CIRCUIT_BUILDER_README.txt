@@ -65,11 +65,21 @@ E:/Ansys/Maxwell/LinearAcceleratorGenerator/LinearAccelerator_20260807_205932.ae
 选择已有的 Maxwell2D Design 和 Maxwell Circuit Design 后，直接点击
 “导出 Circuit 并同步 Parameter Values”。无需先生成过 .sph，程序会：
 1. 从指定名称的现有 Maxwell Circuit 重新导出 .sph。
-2. 将该 .sph 导入 Maxwell 的 External Circuit excitation。
+2. 删除未被电路引用的 .PARAM/.EXPRESSION 定义，保留电路参数的完整递归依赖，
+   然后将该 .sph 导入 Maxwell 的 External Circuit excitation。
 3. 从本次导出的网表中找出实际出现的独立项目全局变量，把 Parameter Values
-   选项卡的 Value 写为同名变量，例如 $Armature_thickness -> $Armature_thickness、
-   $C_1 -> $C_1。dependent variables（如 $coil_R_1）不参与。
+   选项卡的 Value 写为同名变量，例如 $C_1 -> $C_1。
+   dependent variables（如 $coil_R_1）不参与。
 4. 保存 AEDT 工程。修改 Circuit 后可再次点击，同步会重新导出最新网表。
+
+AEDT 2024 R2 的 SPH 导入器会截断过长的物理行。例如原生导出中未被电路使用的
+$mass_coil 公式长达 635 字节，会导致尾部被误识别为不支持的器件名。
+程序导出后自动清理无关定义；若电路必需的记录仍超过 510 字节，会提示先将公式
+拆成较短的项目变量。清理仅作用于 SPH 文件，不修改工程中的质量计算变量。
+导入与 Parameter Values 更新后检查 AEDT 新增错误消息；PyAEDT 返回 True
+而 AEDT 报解析错误时，界面显示失败，不再误报成功。
+原生手动导出不会经过清理。手动处理现有 SPH 可调用
+prepare_external_circuit_netlist(path)，或使用“导出 Circuit 并同步 Parameter Values”。
 
 工作目录的 t91703 plate test.aedt 副本已验证：28 个参数成功映射；将 $C_1
 改为 800uF 后，MaxCircuit 新导出的网表中 $C_1=0.0008F。原工程未修改。
@@ -129,6 +139,18 @@ Winding / R_coil / DIODE：保持默认 0°。
   Winding_n.n1 -> C_storage_n.n1（正极）
   C_storage_n.n2（负极）-> R_ESR_n.n2
   R_ESR_n.n1 -> Ground
+
+储能电容续流支路（single_boost、odd_even_boost 每级固定添加）：
+  C_storage_n.n1（正极）-> D_Fw_n.n2（阴极）
+  D_Fw_n.n1（阳极）-> Fw_n.n2（负端）
+  Fw_n.n1（正端）-> 独立 Ground
+电流表的 Name 固定为 Fw_n，编号沿用线圈级号。电流表正端直接接地，
+不得接到电容负极、ESR 上端或其他级的开关节点。
+续流支路位于电容右侧，二极管阴极向上，电流表正端向下；级间距为 3200 mil。
+二极管直接以 90°、电流表直接以 180° 创建，避免旋转前临时引脚吸附到控制回路。
+原有主二极管 DIODE_n、储能 ESR 与级联接线保持不变。
+薄膜电容+模拟SCR拓扑不添加该支路。重新生成电路后生效，完成提示会列出
+续流二极管 D_Fw_n 与电流表 Fw_n 的数量。
 
 主回路：
   Winding_n.n2 -> R_coil_n.n1

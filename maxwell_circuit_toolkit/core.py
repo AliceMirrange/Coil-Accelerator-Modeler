@@ -17,6 +17,7 @@ source.  One ``SW_VModel`` is shared by every switch.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 import re
@@ -726,6 +727,9 @@ VPWL_POSITIVE_PIN = "n1"
 VPWL_NEGATIVE_PIN = "n2"
 # Probes:VoltmeterG exposes one native terminal, n2; the other is grounded.
 VOLTMETER_G_INPUT_PIN = "n2"
+# Probes:Ammeter measures current from n1 (+) to n2 (-).
+AMMETER_POSITIVE_PIN = "n1"
+AMMETER_NEGATIVE_PIN = "n2"
 
 # Cap's initial voltage is V(n1)-V(n2): n1 is positive, n2 is negative.
 # Rotate 270 degrees so positive n1 is above negative n2. Pin identities,
@@ -1077,6 +1081,27 @@ def create_grounded_voltmeter(
     return probe
 
 
+def create_ammeter(
+    circuit: Any,
+    *,
+    name: str,
+    location: Sequence[float],
+    angle: int | float = 0,
+) -> Any:
+    """Create a named, two-terminal Maxwell Circuit Ammeter probe."""
+    probe = circuit.modeler.schematic.create_component(
+        name=name,
+        component_library="Probes",
+        component_name="Ammeter",
+        location=list(location),
+        angle=angle,
+    )
+    if not probe:
+        raise MaxwellCircuitToolkitError(f"Failed to create Ammeter {name!r}.")
+    set_component_parameter(probe, "Name", name, allow_new_key=False)
+    return probe
+
+
 def _add_stage_voltage_probes(
     circuit: Any,
     stage_index: int,
@@ -1406,6 +1431,29 @@ def connect_storage_capacitor_branch(
     )
 
 
+def connect_capacitor_freewheel_branch(
+    circuit: Any,
+    capacitor: Any,
+    diode: Any,
+    ammeter: Any,
+    ground: Any,
+) -> None:
+    """Connect ground -> Fw (+/-) -> diode (anode/cathode) -> Cap (+).
+
+    Fw's positive terminal has its own ground; it must not join Cap (-),
+    which remains above the capacitor's series ESR.
+    """
+    wire_component_pins(
+        circuit, capacitor, CAPACITOR_POSITIVE_PIN, diode, DIODE_CATHODE_PIN
+    )
+    wire_component_pins(
+        circuit, diode, DIODE_ANODE_PIN, ammeter, AMMETER_NEGATIVE_PIN
+    )
+    wire_component_pins(
+        circuit, ammeter, AMMETER_POSITIVE_PIN, ground, _ground_pin_name(ground)
+    )
+
+
 def connect_single_boost_stage(
     circuit: Any,
     winding: Any,
@@ -1599,18 +1647,122 @@ def export_and_assign_external_circuit(
         raise MaxwellCircuitToolkitError(f"Failed to export Maxwell Circuit netlist: {path}")
     if not path.is_file() or path.stat().st_size == 0:
         raise MaxwellCircuitToolkitError(f"Maxwell Circuit export produced no netlist: {path}")
-    ok = maxwell_app.edit_external_circuit(
+    prepare_external_circuit_netlist(path)
+    _edit_external_circuit_checked(
+        maxwell_app,
         netlist_file_path=str(path),
         schematic_design_name=circuit_design,
     )
-    if not ok:
-        raise MaxwellCircuitToolkitError(
-            "Maxwell2d.edit_external_circuit() failed after netlist export."
-        )
     return path
 
 
 _PROJECT_VAR_TOKEN = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*")
+_PROJECT_VAR_DEFINITION = re.compile(
+    r"^\s*\.(?:PARAM|EXPRESSION)\s+(\$[A-Za-z_][A-Za-z0-9_]*)\s*=",
+    re.IGNORECASE,
+)
+
+
+def prepare_external_circuit_netlist(netlist_path: str | Path) -> list[str]:
+    """Keep circuit-used project definitions and their complete dependencies.
+
+    Native export includes every project variable, including mechanical mass
+    expressions. AEDT 2024 R2 splits a physical netlist line after 511 bytes;
+    an unused long expression can consequently make the whole import fail.
+    Remove only unreachable project definitions, never circuit records, and
+    reject remaining overlong records instead of truncating their expressions.
+    """
+    path = Path(netlist_path)
+    data = path.read_bytes().decode("utf-8-sig")
+    records: list[str] = []
+    for line in data.splitlines(keepends=True):
+        if line.lstrip().startswith("+") and records:
+            records[-1] += line
+        else:
+            records.append(line)
+
+    definitions: dict[str, list[str]] = {}
+    required: set[str] = set()
+    has_external_definitions = False
+    for record in records:
+        if re.match(r"\s*\.(?:INCLUDE|INC|LIB)\b", record, re.IGNORECASE):
+            has_external_definitions = True
+        match = _PROJECT_VAR_DEFINITION.match(record)
+        if match:
+            definitions.setdefault(match.group(1).casefold(), []).append(record[match.end():])
+        elif not record.lstrip().startswith(("*", ";")):
+            required.update(token.casefold() for token in _PROJECT_VAR_TOKEN.findall(record))
+    # External files can reference globals that never appear in this file.
+    # Preserve them all rather than guess those unseen dependencies.
+    if has_external_definitions:
+        required.update(definitions)
+    pending = list(required)
+    while pending:
+        name = pending.pop()
+        for expression in definitions.get(name, []):
+            for token in _PROJECT_VAR_TOKEN.findall(expression):
+                dependency = token.casefold()
+                if dependency not in required:
+                    required.add(dependency)
+                    pending.append(dependency)
+
+    removed: list[str] = []
+    kept: list[str] = []
+    for record in records:
+        match = _PROJECT_VAR_DEFINITION.match(record)
+        if match and match.group(1).casefold() not in required:
+            removed.append(match.group(1))
+        else:
+            kept.append(record)
+    cleaned = "".join(kept)
+    for line_number, line in enumerate(cleaned.splitlines(), start=1):
+        if not line.lstrip().startswith(("*", ";")) and len(line.encode("utf-8")) > 510:
+            match = _PROJECT_VAR_DEFINITION.match(line)
+            label = match.group(1) if match else f"line {line_number}"
+            raise MaxwellCircuitToolkitError(
+                f"SPH record {label} is {len(line.encode('utf-8'))} bytes long; "
+                "AEDT's external-circuit importer cannot safely read more than 510. "
+                "Split this expression into shorter project variables before exporting."
+            )
+    if removed:
+        path.write_bytes(cleaned.encode("utf-8"))
+    return removed
+
+
+def _external_circuit_error_messages(maxwell_app: Any) -> list[str]:
+    """Read project-wide errors, including messages emitted by the Circuit design."""
+    desktop = getattr(maxwell_app, "odesktop", None)
+    if desktop is None:
+        desktop = getattr(getattr(maxwell_app, "desktop_class", None), "odesktop", None)
+    if desktop is None:
+        return []
+    try:
+        return [str(message) for message in desktop.GetMessages(
+            str(getattr(maxwell_app, "project_name", "")), "", 2
+        ) or []]
+    except Exception as exc:
+        raise MaxwellCircuitToolkitError(
+            "Could not check AEDT messages to confirm the External Circuit import."
+        ) from exc
+
+
+def _edit_external_circuit_checked(maxwell_app: Any, **kwargs: Any) -> None:
+    """Reject native import errors even when PyAEDT unconditionally returns True."""
+    before = Counter(_external_circuit_error_messages(maxwell_app))
+    ok = maxwell_app.edit_external_circuit(**kwargs)
+    new_errors: list[str] = []
+    for message in _external_circuit_error_messages(maxwell_app):
+        if before[message]:
+            before[message] -= 1
+        else:
+            new_errors.append(message)
+    if new_errors:
+        raise MaxwellCircuitToolkitError(
+            "AEDT rejected the External Circuit import or parameter update:\n"
+            + "\n".join(new_errors)
+        )
+    if not ok:
+        raise MaxwellCircuitToolkitError("Maxwell2d.edit_external_circuit() failed.")
 
 
 def project_variables_referenced_by_netlist(netlist_path: str | Path) -> list[str]:
@@ -1656,16 +1808,12 @@ def mirror_external_circuit_project_variables(
             f"in {netlist_path}."
         )
     parameters = {name: name for name in names}
-    ok = maxwell_app.edit_external_circuit(
+    _edit_external_circuit_checked(
+        maxwell_app,
         netlist_file_path="",
         schematic_design_name=circuit_design,
         parameters=parameters,
     )
-    if not ok:
-        raise MaxwellCircuitToolkitError(
-            "Maxwell2d.edit_external_circuit(parameters=...) failed while updating "
-            "External Circuit Parameter Values."
-        )
     return parameters
 
 
@@ -1704,6 +1852,8 @@ class AcceleratorCircuitResult:
     vpwl_sources: list[Any] = field(default_factory=list)
     vpulse_sources: list[Any] = field(default_factory=list)
     diodes: list[Any] = field(default_factory=list)
+    freewheel_diodes: list[Any] = field(default_factory=list)
+    freewheel_current_probes: list[Any] = field(default_factory=list)
     resistors: list[Any] = field(default_factory=list)
     pulse_shunt_resistors: list[Any] = field(default_factory=list)
     storage_capacitors: list[Any] = field(default_factory=list)
@@ -1819,7 +1969,7 @@ def _place_boost_topology(
     opt: AcceleratorCircuitOptions,
     progress: Progress,
 ) -> tuple[
-    list[Any], list[Any], list[Any], list[Any], list[Any],
+    list[Any], list[Any], list[Any], list[Any], list[Any], list[Any], list[Any],
     list[Any], list[Any], list[Any], list[Any], Any, Any
 ]:
     """Place and wire the selected single-path or odd/even Boost topology."""
@@ -1837,7 +1987,9 @@ def _place_boost_topology(
     model_y = 3400 + (
         parity_row_offset if opt.topology == TOPOLOGY_ODD_EVEN_BOOST else 0
     )
-    stage_pitch = 2400
+    # Reserve room for the capacitor and its vertical freewheel branch.
+    # At 2400 mil, the old branch crossed the preceding switching node.
+    stage_pitch = 3200
     winding_x0 = 750
     resistor_dx = 550
     switch_dx = 1050
@@ -1864,6 +2016,8 @@ def _place_boost_topology(
     switches: list[Any] = []
     pulses: list[Any] = []
     diodes: list[Any] = []
+    freewheel_diodes: list[Any] = []
+    freewheel_current_probes: list[Any] = []
     resistors: list[Any] = []
     pulse_shunts: list[Any] = []
     storage_capacitors: list[Any] = []
@@ -1970,6 +2124,38 @@ def _place_boost_topology(
             location=[winding_x + storage_branch_dx, storage_cap_y + row_offset],
             angle=0,
         )
+        freewheel_diode = create_diode(
+            circuit,
+            name=f"D_Fw_{stage_i}",
+            model_name=opt.diode_model_name,
+            location=[winding_x + storage_branch_dx + 350, storage_cap_y + row_offset],
+            angle=90,
+        )
+        # Use the final orientation at creation: a temporary horizontal diode
+        # would touch R_VPULSE.n2, and AEDT preserves that accidental connection
+        # when rotating the symbol afterward.
+        freewheel_current_probe = create_ammeter(
+            circuit,
+            name=f"Fw_{stage_i}",
+            location=[
+                winding_x + storage_branch_dx + 350,
+                storage_esr_y + row_offset,
+            ],
+            angle=180,
+        )
+        # Positive n1 faces ground below; negative n2 faces the diode above.
+        freewheel_ground = create_ground(
+            circuit,
+            location=[
+                winding_x + storage_branch_dx + 350,
+                storage_ground_y + row_offset,
+            ],
+            angle=0,
+        )
+        connect_capacitor_freewheel_branch(
+            circuit, storage_capacitor, freewheel_diode, freewheel_current_probe,
+            freewheel_ground,
+        )
         storage_esr = create_storage_esr_resistor(
             circuit,
             name=f"R_ESR_{stage_i}",
@@ -2030,8 +2216,13 @@ def _place_boost_topology(
         resistors.append(resistor)
         pulse_shunts.append(pulse_shunt)
         storage_capacitors.append(storage_capacitor)
+        freewheel_diodes.append(freewheel_diode)
+        freewheel_current_probes.append(freewheel_current_probe)
         storage_esr_resistors.append(storage_esr)
-        grounds.extend([pulse_ground, control_ground, main_ground, storage_ground])
+        grounds.extend([
+            pulse_ground, control_ground, main_ground, storage_ground,
+            freewheel_ground,
+        ])
 
     if opt.topology == TOPOLOGY_SINGLE_BOOST:
         # DIODE_n.n2 feeds Winding_(n+1).n1, which is also that stage's
@@ -2092,9 +2283,9 @@ def _place_boost_topology(
             return_resistors.append(resistor)
 
     return (
-        switches, pulses, diodes, resistors, pulse_shunts,
-        storage_capacitors, storage_esr_resistors, grounds,
-        return_resistors, switch_model, diode_model,
+        switches, pulses, diodes, freewheel_diodes, freewheel_current_probes,
+        resistors, pulse_shunts, storage_capacitors, storage_esr_resistors,
+        grounds, return_resistors, switch_model, diode_model,
     )
 
 
@@ -2106,7 +2297,8 @@ def _place_thin_film_scr_topology(
     progress: Progress,
 ) -> tuple[
     list[Any], list[Any], list[Any], list[Any], list[Any],
-    list[Any], list[Any], list[Any], list[Any], Any, Any
+    list[Any], list[Any], list[Any], list[Any], list[Any],
+    list[Any], Any, Any
 ]:
     """Place independent capacitor-Winding-diode-switch loops."""
     switch_model = create_voltage_switch_model(
@@ -2200,7 +2392,7 @@ def _place_thin_film_scr_topology(
         grounds.extend([main_ground, control_ground])
 
     return (
-        switches, pulses, diodes, [], [], capacitors, [], grounds, [],
+        switches, pulses, diodes, [], [], [], [], capacitors, [], grounds, [],
         switch_model, diode_model,
     )
 
@@ -2329,9 +2521,9 @@ def build_accelerator_external_circuit(
         )
     verify_aedt_supported_real_variables(maxwell_app, required_variables)
     (
-        switches, pulses, diodes, resistors, pulse_shunts,
-        storage_capacitors, storage_esr_resistors, grounds,
-        return_resistors, switch_model, diode_model,
+        switches, pulses, diodes, freewheel_diodes, freewheel_current_probes,
+        resistors, pulse_shunts, storage_capacitors, storage_esr_resistors,
+        grounds, return_resistors, switch_model, diode_model,
     ) = placement(circuit, windings, stage_indices, opt, progress)
 
     _report(progress, "正在添加各级 VC_n 和 CTRL_n 电压探针…")
@@ -2373,6 +2565,8 @@ def build_accelerator_external_circuit(
         vpwl_sources=[] if scr_topology else pulses[:1],
         vpulse_sources=pulses if scr_topology else pulses[1:],
         diodes=diodes,
+        freewheel_diodes=freewheel_diodes,
+        freewheel_current_probes=freewheel_current_probes,
         resistors=resistors,
         pulse_shunt_resistors=pulse_shunts,
         storage_capacitors=storage_capacitors,

@@ -292,6 +292,8 @@ def build_circuit(config: GUIConfig, progress) -> dict[str, Any]:
             "vpwl_count": len(result.vpwl_sources),
             "vpulse_count": len(result.vpulse_sources),
             "diode_count": len(result.diodes),
+            "freewheel_diode_count": len(result.freewheel_diodes),
+            "freewheel_current_probe_count": len(result.freewheel_current_probes),
             "resistor_count": len(result.resistors),
             "pulse_shunt_resistor_count": len(result.pulse_shunt_resistors),
             "storage_capacitor_count": len(result.storage_capacitors),
@@ -798,6 +800,8 @@ class CircuitBuilderGUI:
                     vpwl_count = int(payload.get("vpwl_count", 0))
                     vpulse_count = int(payload.get("vpulse_count", 0))
                     diode_count = int(payload.get("diode_count", 0))
+                    freewheel_diode_count = int(payload.get("freewheel_diode_count", 0))
+                    freewheel_probe_count = int(payload.get("freewheel_current_probe_count", 0))
                     resistor_count = int(payload.get("resistor_count", 0))
                     shunt_count = int(payload.get("pulse_shunt_resistor_count", 0))
                     storage_cap_count = int(payload.get("storage_capacitor_count", 0))
@@ -819,6 +823,8 @@ class CircuitBuilderGUI:
                         f"VPWL：{vpwl_count}\n"
                         f"VPULSE：{vpulse_count}\n"
                         f"DIODE：{diode_count}\n"
+                        f"储能电容续流二极管 D_Fw_n：{freewheel_diode_count}\n"
+                        f"续流电流表 Fw_n：{freewheel_probe_count}\n"
                         f"线圈串联电阻：{resistor_count}（R=${self.coil_resistance_prefix}_n）\n"
                         f"位置电压源并联电阻：{shunt_count}（{self.pulse_shunt_resistance.get()}）\n"
                         f"储能电容：{storage_cap_count}（C=${self.capacitance_prefix}_n，IC=${self.initial_voltage_variable}）\n"
