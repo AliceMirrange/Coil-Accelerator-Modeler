@@ -9,9 +9,8 @@ The functions in this module follow the AEDT/PyAEDT external-circuit workflow:
 4. Export the circuit as an ``.sph`` netlist.
 5. ``Maxwell2d.edit_external_circuit()`` assigns that netlist back to Maxwell.
 
-The accelerator-specific helper uses ``SW_V4`` (voltage-controlled switch with
-controlling port), because that element can be wired directly to a ``VPulse``
-source.  One ``SW_VModel`` is shared by every switch.
+Boost stages use position-controlled SW_V4 elements. Film-capacitor SCR
+stages use SW_I4 with anode-current feedback and a timed gate.
 """
 
 from __future__ import annotations
@@ -20,6 +19,7 @@ from dataclasses import dataclass, field
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+import math
 import re
 
 from maxwell2d_toolkit.si import (
@@ -95,13 +95,13 @@ _DEFAULT_DIODE_PARAMETERS = {
 TOPOLOGY_SINGLE_BOOST = "single_boost"
 TOPOLOGY_ODD_EVEN_BOOST = "odd_even_boost"
 TOPOLOGY_FILM_CAPACITOR_SCR = "film_capacitor_scr"
-SCR_HOLD_PULSE_WIDTH = "1e9mm"
+SCR_GATE_WIDTH_US = 100.0
 PROJECTILE_MOVE_VECTOR = projectile_move_vector()
 PROJECTILE_MOVE_REMINDER = projectile_move_reminder()
 TOPOLOGY_DEFINITIONS: dict[str, str] = {
     TOPOLOGY_SINGLE_BOOST: "单路Boost",
     TOPOLOGY_ODD_EVEN_BOOST: "奇偶Boost",
-    TOPOLOGY_FILM_CAPACITOR_SCR: "薄膜电容+模拟SCR",
+    TOPOLOGY_FILM_CAPACITOR_SCR: "薄膜电容+模拟SCR (SW_I4)",
 }
 
 
@@ -738,6 +738,10 @@ SW_V4_MAIN_1_PIN = "n1"
 SW_V4_MAIN_2_PIN = "n2"
 SW_V4_CONTROL_PLUS_PIN = "n3"
 SW_V4_CONTROL_MINUS_PIN = "n4"
+SW_I4_MAIN_1_PIN = "n1"
+SW_I4_MAIN_2_PIN = "n2"
+SW_I4_SENSE_PLUS_PIN = "n3"
+SW_I4_SENSE_MINUS_PIN = "n4"
 
 # The 2026-08-08 AEDT component-library survey established the native names
 # and terminal order for every component used below.  These are fixed identities.
@@ -1300,6 +1304,38 @@ def create_ground(
     return ground
 
 
+def create_current_switch_model(
+    circuit: Any, *, name: str, ron: str, roff: str, ion: str, ioff: str,
+    location: Sequence[float],
+) -> Any:
+    """Place a shared CSW model with distinct trigger and holding currents."""
+    model = circuit.modeler.schematic.create_component(
+        name=name, component_library="Passive Elements", component_name="SW_IModel",
+        location=list(location), angle=0,
+    )
+    if not model:
+        raise MaxwellCircuitToolkitError("Failed to create SW_IModel component.")
+    for key, value in (("DeviceName", name), ("Ron", ron), ("Roff", roff),
+                       ("Ion", ion), ("Ioff", ioff)):
+        set_component_parameter(model, key, value, allow_new_key=False)
+    return model
+
+
+def create_current_controlled_switch(
+    circuit: Any, *, name: str, model_name: str, location: Sequence[float],
+) -> Any:
+    """Place the four-terminal SW_I4 with its own zero-volt current input."""
+    switch = circuit.modeler.schematic.create_component(
+        name=name, component_library="Passive Elements", component_name="SW_I4",
+        location=list(location), angle=0,
+    )
+    if not switch:
+        raise MaxwellCircuitToolkitError(f"Failed to create SW_I4 {name!r}.")
+    set_component_parameter(switch, ("MOD", "Mod", "mod"), model_name)
+    rotate_ccw_three_times(circuit, switch)
+    return switch
+
+
 def create_voltage_controlled_switch(
     circuit: Any,
     *,
@@ -1541,30 +1577,52 @@ def connect_thin_film_scr_stage(
     diode: Any,
     switch: Any,
     pulse: Any,
+    *,
+    timing_capacitor: Any,
+    timing_resistor: Any,
+    gate_switch: Any,
+    gate_resistor: Any,
+    gate_probe: Any,
     main_ground: Any,
-    control_ground: Any,
+    pulse_ground: Any,
+    timing_ground: Any,
+    gate_ground: Any,
+    sense_ground: Any,
 ) -> None:
-    """Wire one isolated C-Winding-DIODE-SW loop and its VPULSE control."""
-    mg = _ground_pin_name(main_ground)
-    cg = _ground_pin_name(control_ground)
-    wire_component_pins(
-        circuit, capacitor, CAPACITOR_STAGE_NODE_PIN, winding, WINDING_LEFT_PIN,
-        route="manhattan_y_first",
-    )
-    wire_component_pins(
-        circuit, winding, WINDING_RIGHT_PIN, diode, DIODE_ANODE_PIN
-    )
-    wire_component_pins(
-        circuit, diode, DIODE_CATHODE_PIN, switch, SW_V4_MAIN_1_PIN
-    )
-    wire_component_pins(
-        circuit, switch, SW_V4_MAIN_2_PIN, capacitor, CAPACITOR_ESR_PIN
-    )
-    wire_component_pins(circuit, capacitor, CAPACITOR_ESR_PIN, main_ground, mg)
-    connect_vpulse_to_switch_control(circuit, pulse, switch)
-    wire_component_pins(
-        circuit, pulse, VPULSE_NEGATIVE_PIN, control_ground, cg
-    )
+    """Connect a current-latched SCR and its position-triggered one-shot.
+
+    The SW_I4 current input is a zero-volt branch. Join n2 to n3 so the
+    anode and gate currents both flow into n3. Only n4 goes to ground.
+    The RC network and the gate current limiter are outside the load loop.
+    """
+    def wire(a: Any, pin_a: str, b: Any, pin_b: str, *, vertical: bool = False) -> None:
+        wire_component_pins(
+            circuit, a, pin_a, b, pin_b,
+            route="manhattan_y_first" if vertical else "manhattan_x_first",
+        )
+
+    def ground(component: Any, pin: str, reference: Any) -> None:
+        wire(component, pin, reference, _ground_pin_name(reference))
+
+    wire(capacitor, CAPACITOR_POSITIVE_PIN, winding, WINDING_LEFT_PIN, vertical=True)
+    wire(winding, WINDING_RIGHT_PIN, diode, DIODE_ANODE_PIN)
+    wire(diode, DIODE_CATHODE_PIN, switch, SW_I4_MAIN_1_PIN)
+    ground(capacitor, CAPACITOR_NEGATIVE_PIN, main_ground)
+    wire(switch, SW_I4_MAIN_2_PIN, gate_probe, AMMETER_NEGATIVE_PIN, vertical=True)
+    wire(gate_probe, AMMETER_NEGATIVE_PIN, switch, SW_I4_SENSE_PLUS_PIN, vertical=True)
+    ground(switch, SW_I4_SENSE_MINUS_PIN, sense_ground)
+
+    # After the POS edge, the timer's control voltage decays from Vstep
+    # to Vstep/e in R*C seconds, independently of the speed of the mover.
+    wire(pulse, VPULSE_POSITIVE_PIN, timing_capacitor, CAPACITOR_POSITIVE_PIN)
+    ground(pulse, VPULSE_NEGATIVE_PIN, pulse_ground)
+    wire(timing_capacitor, CAPACITOR_POSITIVE_PIN, gate_switch, SW_V4_MAIN_1_PIN)
+    wire(timing_capacitor, CAPACITOR_NEGATIVE_PIN, gate_switch, SW_V4_CONTROL_PLUS_PIN)
+    wire(timing_capacitor, CAPACITOR_NEGATIVE_PIN, timing_resistor, RESISTOR_LEFT_PIN)
+    ground(timing_resistor, RESISTOR_RIGHT_PIN, timing_ground)
+    ground(gate_switch, SW_V4_CONTROL_MINUS_PIN, gate_ground)
+    wire(gate_switch, SW_V4_MAIN_2_PIN, gate_resistor, RESISTOR_LEFT_PIN, vertical=True)
+    wire(gate_resistor, RESISTOR_RIGHT_PIN, gate_probe, AMMETER_POSITIVE_PIN)
 
 
 def connect_boost_cascade(circuit: Any, diode: Any, next_winding: Any) -> None:
@@ -1940,6 +1998,7 @@ class AcceleratorCircuitResult:
     netlist_path: Path | None = None
     capacitor_voltage_probes: list[Any] = field(default_factory=list)
     control_voltage_probes: list[Any] = field(default_factory=list)
+    gate_current_probes: list[Any] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -1979,7 +2038,8 @@ class AcceleratorCircuitOptions:
     first_stage_position_on: str = "-1000mm"
     projectile_initial_z_variable: str = PROJECTILE_INITIAL_Z_VARIABLE
     fallback_projectile_initial_z: str = PROJECTILE_INITIAL_Z_DEFAULT
-    scr_hold_pulse_width: str = SCR_HOLD_PULSE_WIDTH
+    scr_gate_width_us: float = SCR_GATE_WIDTH_US
+    scr_freewheel: bool = True
     delete_existing_circuit: bool = True
     initial_position_mode: str = INITIAL_POSITION_ABSOLUTE
     coil_length_prefix: str = _DEFAULT_PREFIXES["length"]
@@ -2041,10 +2101,7 @@ def _place_boost_topology(
     stage_indices: Sequence[int],
     opt: AcceleratorCircuitOptions,
     progress: Progress,
-) -> tuple[
-    list[Any], list[Any], list[Any], list[Any], list[Any], list[Any], list[Any],
-    list[Any], list[Any], list[Any], list[Any], Any, Any
-]:
+) -> AcceleratorCircuitResult:
     """Place and wire the selected single-path or odd/even Boost topology."""
     # AEDT schematic Y increases upward. Keep Winding/R/DIODE on the upper
     # rail, the switch plus default-vertical VPULSE below it, and grounds lower still.
@@ -2355,10 +2412,15 @@ def _place_boost_topology(
             )
             return_resistors.append(resistor)
 
-    return (
-        switches, pulses, diodes, freewheel_diodes, freewheel_current_probes,
-        resistors, pulse_shunts, storage_capacitors, storage_esr_resistors,
-        grounds, return_resistors, switch_model, diode_model,
+    return AcceleratorCircuitResult(
+        circuit=circuit, topology=opt.topology, windings=list(windings),
+        switches=switches, pulses=pulses, vpwl_sources=pulses[:1], vpulse_sources=pulses[1:],
+        diodes=diodes, freewheel_diodes=freewheel_diodes,
+        freewheel_current_probes=freewheel_current_probes,
+        resistors=resistors, pulse_shunt_resistors=pulse_shunts,
+        storage_capacitors=storage_capacitors, storage_esr_resistors=storage_esr_resistors,
+        return_resistors=return_resistors, last_resistor=return_resistors[-1] if return_resistors else None,
+        grounds=grounds, switch_model=switch_model, diode_model=diode_model,
     )
 
 
@@ -2368,106 +2430,101 @@ def _place_thin_film_scr_topology(
     stage_indices: Sequence[int],
     opt: AcceleratorCircuitOptions,
     progress: Progress,
-) -> tuple[
-    list[Any], list[Any], list[Any], list[Any], list[Any],
-    list[Any], list[Any], list[Any], list[Any], list[Any],
-    list[Any], Any, Any
-]:
-    """Place independent capacitor-Winding-diode-switch loops."""
-    switch_model = create_voltage_switch_model(
-        circuit,
-        name=opt.switch_model_name,
-        ron=opt.ron,
-        roff=opt.roff,
-        von=_voltage_property(opt.von),
-        voff=_voltage_property(opt.voff),
-        location=[900, 4300],
+) -> AcceleratorCircuitResult:
+    """Build independent SW_I4 stages with timed gates and optional diode returns."""
+    result = AcceleratorCircuitResult(circuit=circuit, topology=opt.topology, windings=list(windings))
+    result.switch_model = create_current_switch_model(
+        circuit, name=opt.switch_model_name, ron=opt.ron, roff=opt.roff,
+        ion="20A", ioff="0.1A", location=[4200, 5600],
     )
-    diode_model = create_diode_model(
-        circuit,
-        name=opt.diode_model_name,
-        parameters=opt.diode_model_parameters,
-        location=[2300, 4300],
+    result.diode_model = create_diode_model(
+        circuit, name=opt.diode_model_name, parameters=opt.diode_model_parameters,
+        location=[6100, 5600],
     )
-    vinit_ref = str(opt.initial_voltage_variable).strip()
-    if not vinit_ref.startswith("$"):
-        vinit_ref = "$" + vinit_ref
-
-    switches: list[Any] = []
-    pulses: list[Any] = []
-    diodes: list[Any] = []
-    capacitors: list[Any] = []
-    grounds: list[Any] = []
-    for row_number, (stage_i, winding) in enumerate(
-        zip(stage_indices, windings), start=1
-    ):
-        _report(
-            progress,
-            f"\u6b63\u5728\u5efa\u7acb{topology_display_name(opt.topology)}\u7b2c {stage_i} \u7ea7"
-            f"\uff08{row_number}/{len(windings)}\uff09\u2026",
-        )
-        base_x = 650 + (row_number - 1) * 3200
-        winding.location = [base_x + 850, 3000]
-        capacitor = create_storage_capacitor(
-            circuit,
-            name=f"C_film_{stage_i}",
-            capacitance=f"${opt.capacitance_prefix}_{stage_i}",
-            initial_voltage=vinit_ref,
-            location=[base_x, 2450],
-            angle=0,
+    # The auxiliary switch forms a rectangular gate current. With 1 kohm
+    # timing resistance, a capacitance of N nF gives a nominal width of N us.
+    timer_model = "ScrGateTimer"
+    create_voltage_switch_model(
+        circuit, name=timer_model, ron="0.001ohm", roff="1e9ohm",
+        von="20V", voff=f"{30 / math.e:.12g}V", location=[700, 5600],
+    )
+    timing_c = f"{float(opt.scr_gate_width_us):.12g}nF"
+    vinit_ref = "$" + str(opt.initial_voltage_variable).strip().lstrip("$")
+    for row, (i, winding) in enumerate(zip(stage_indices, windings)):
+        _report(progress, f"正在建立{topology_display_name(opt.topology)}第 {i} 级（{row+1}/{len(windings)}）…")
+        dx = row * 7500
+        winding.location = [dx + 5400, 4300]
+        cap = create_storage_capacitor(
+            circuit, name=f"C_film_{i}", capacitance=f"${opt.capacitance_prefix}_{i}",
+            initial_voltage=vinit_ref, location=[dx + 4000, 3500],
         )
         diode = create_diode(
-            circuit,
-            name=f"DIODE_{stage_i}",
-            model_name=opt.diode_model_name,
-            location=[base_x + 1700, 2700],
-            angle=0,
+            circuit, name=f"DIODE_{i}", model_name=opt.diode_model_name,
+            location=[dx + 6300, 4300],
         )
-        rotate_ccw_three_times(circuit, diode)
-        switch = create_voltage_controlled_switch(
-            circuit,
-            name=f"SW_{stage_i}",
-            model_name=opt.switch_model_name,
-            location=[base_x + 1700, 1900],
-            angle=0,
+        switch = create_current_controlled_switch(
+            circuit, name=f"SW_{i}", model_name=opt.switch_model_name,
+            location=[dx + 7000, 3200],
         )
-        pulse = create_position_vpulse(
-            circuit,
-            name=f"VPULSE_{stage_i}",
-            td=_vpulse_td_expression(stage_i, opt),
-            pw=_position_property(opt.scr_hold_pulse_width),
-            period=_position_property(opt.period),
-            v1=_voltage_property(opt.v1),
-            v2=_voltage_property(opt.v2),
-            tr=opt.tr,
-            tf=opt.tf,
-            location=[base_x + 950, 1550],
-            angle=0,
-        )
-        main_ground = create_ground(circuit, location=[base_x, 850], angle=0)
-        control_ground = create_ground(
-            circuit, location=[base_x + 950, 850], angle=0
-        )
-        connect_thin_film_scr_stage(
-            circuit,
-            winding,
-            capacitor,
-            diode,
-            switch,
-            pulse,
-            main_ground,
-            control_ground,
-        )
-        switches.append(switch)
-        pulses.append(pulse)
-        diodes.append(diode)
-        capacitors.append(capacitor)
-        grounds.extend([main_ground, control_ground])
+        if opt.scr_freewheel:
+            fw = create_diode(
+                circuit, name=f"D_Fw_{i}", model_name=opt.diode_model_name,
+                location=[dx + 4600, 3500], angle=90,
+            )
+            fw_probe = create_ammeter(
+                circuit, name=f"Fw_{i}", location=[dx + 4600, 3000], angle=180,
+            )
+            g_fw = create_ground(circuit, location=[dx + 4600, 2600])
+            connect_capacitor_freewheel_branch(circuit, cap, fw, fw_probe, g_fw)
+            result.freewheel_diodes.append(fw)
+            result.freewheel_current_probes.append(fw_probe)
+            result.grounds.append(g_fw)
 
-    return (
-        switches, pulses, diodes, [], [], [], [], capacitors, [], grounds, [],
-        switch_model, diode_model,
-    )
+        # Maxwell POS uses distance for *all* pulse parameters. Use only
+        # the leading edge here. The RC timer sets the gate width in time.
+        pulse = create_position_vpulse(
+            circuit, name=f"VPULSE_{i}", td=_vpulse_td_expression(i, opt),
+            v1="0V", v2="30V", tr="0", tf="0", pw="1e8mm", period="1e9mm",
+            location=[dx + 600, 3700],
+        )
+        timing_cap = create_storage_capacitor(
+            circuit, name=f"C_Timer_{i}", capacitance=timing_c, initial_voltage="0V",
+            location=[dx + 1400, 3700],
+        )
+        timing_res = create_resistor(
+            circuit, name=f"Timer_{i}", value="1000ohm", location=[dx + 1400, 2900], angle=270,
+        )
+        gate_switch = create_voltage_controlled_switch(
+            circuit, name=f"GateSwitch_{i}", model_name=timer_model, location=[dx + 2400, 3500],
+        )
+        # 30 V / (0.999 ohm + 1 mohm) gives 30 A at the ideal sense port.
+        gate_res = create_resistor(
+            circuit, name=f"Gate_{i}", value="0.999ohm", location=[dx + 3300, 2200],
+        )
+        gate_probe = create_ammeter(circuit, name=f"Gate_{i}", location=[dx + 5300, 2200])
+        rotate_ccw_once(circuit, gate_probe)
+        grounds = [
+            create_ground(circuit, location=[dx + x, y])
+            for x, y in ((600, 2300), (1400, 2300), (2000, 2300),
+                         (4000, 2600), (6600, 2400))
+        ]
+        g_pulse, g_timing, g_gate, g_main, g_sense = grounds
+        connect_thin_film_scr_stage(
+            circuit, winding, cap, diode, switch, pulse,
+            timing_capacitor=timing_cap, timing_resistor=timing_res,
+            gate_switch=gate_switch, gate_resistor=gate_res, gate_probe=gate_probe,
+            pulse_ground=g_pulse, timing_ground=g_timing, gate_ground=g_gate,
+            main_ground=g_main, sense_ground=g_sense,
+        )
+        result.switches.append(switch)
+        result.pulses.append(pulse)
+        result.vpulse_sources.append(pulse)
+        result.diodes.append(diode)
+        result.storage_capacitors.append(cap)
+        result.gate_current_probes.append(gate_probe)
+        result.grounds.extend(grounds)
+
+    return result
 
 
 def build_accelerator_external_circuit(
@@ -2484,6 +2541,12 @@ def build_accelerator_external_circuit(
     """
     opt = options or AcceleratorCircuitOptions()
     topology_display_name(opt.topology)  # validate early
+    if opt.topology == TOPOLOGY_FILM_CAPACITOR_SCR:
+        width = float(opt.scr_gate_width_us)
+        if not math.isfinite(width) or width <= 0:
+            raise ValueError("SCR 门极脉宽必须为正的有限微秒数。")
+        if "scrgatetimer" in {opt.switch_model_name.casefold(), opt.diode_model_name.casefold()}:
+            raise ValueError("ScrGateTimer 为 SCR 门极定时模型的保留名称。")
     initial_variables = ensure_initial_position_variables(
         maxwell_app,
         mode=opt.initial_position_mode,
@@ -2593,21 +2656,14 @@ def build_accelerator_external_circuit(
             ]
         )
     verify_aedt_supported_real_variables(maxwell_app, required_variables)
-    (
-        switches, pulses, diodes, freewheel_diodes, freewheel_current_probes,
-        resistors, pulse_shunts, storage_capacitors, storage_esr_resistors,
-        grounds, return_resistors, switch_model, diode_model,
-    ) = placement(circuit, windings, stage_indices, opt, progress)
+    result = placement(circuit, windings, stage_indices, opt, progress)
+    result.created_variables = created_variables
 
     _report(progress, "正在添加各级 VC_n 和 CTRL_n 电压探针…")
-    capacitor_voltage_probes: list[Any] = []
-    control_voltage_probes: list[Any] = []
-    for index, capacitor, source in zip(stage_indices, storage_capacitors, pulses):
-        vc, ctrl = _add_stage_voltage_probes(
-            circuit, index, capacitor, source,
-        )
-        capacitor_voltage_probes.append(vc)
-        control_voltage_probes.append(ctrl)
+    for index, capacitor, source in zip(stage_indices, result.storage_capacitors, result.pulses):
+        vc, ctrl = _add_stage_voltage_probes(circuit, index, capacitor, source)
+        result.capacitor_voltage_probes.append(vc)
+        result.control_voltage_probes.append(ctrl)
 
     if netlist_path is None:
         project_file = Path(str(getattr(maxwell_app, "project_file", "external_circuit.aedt")))
@@ -2616,12 +2672,14 @@ def build_accelerator_external_circuit(
         )
 
     _report(progress, "正在导出 .sph 并回写 Edit External Circuit…")
-    assigned_path = export_and_assign_external_circuit(
-        maxwell_app,
-        circuit,
-        circuit_design=opt.circuit_design,
-        netlist_path=netlist_path,
-        expected_current_probes=[f"VFw_{index}" for index in stage_indices] if freewheel_current_probes else (),
+    probes = []
+    if opt.topology != TOPOLOGY_FILM_CAPACITOR_SCR or opt.scr_freewheel:
+        probes.extend(f"VFw_{index}" for index in stage_indices)
+    if opt.topology == TOPOLOGY_FILM_CAPACITOR_SCR:
+        probes.extend(f"VGate_{index}" for index in stage_indices)
+    result.netlist_path = export_and_assign_external_circuit(
+        maxwell_app, circuit, circuit_design=opt.circuit_design,
+        netlist_path=netlist_path, expected_current_probes=probes,
     )
 
     try:
@@ -2629,29 +2687,4 @@ def build_accelerator_external_circuit(
     except TypeError:
         maxwell_app.save_project(str(getattr(maxwell_app, "project_file", "")))
 
-    scr_topology = opt.topology == TOPOLOGY_FILM_CAPACITOR_SCR
-    return AcceleratorCircuitResult(
-        circuit=circuit,
-        topology=opt.topology,
-        windings=list(windings),
-        switches=switches,
-        pulses=pulses,
-        vpwl_sources=[] if scr_topology else pulses[:1],
-        vpulse_sources=pulses if scr_topology else pulses[1:],
-        diodes=diodes,
-        freewheel_diodes=freewheel_diodes,
-        freewheel_current_probes=freewheel_current_probes,
-        resistors=resistors,
-        pulse_shunt_resistors=pulse_shunts,
-        storage_capacitors=storage_capacitors,
-        storage_esr_resistors=storage_esr_resistors,
-        return_resistors=return_resistors,
-        last_resistor=return_resistors[-1] if return_resistors else None,
-        grounds=grounds,
-        switch_model=switch_model,
-        diode_model=diode_model,
-        created_variables=created_variables,
-        netlist_path=assigned_path,
-        capacitor_voltage_probes=capacitor_voltage_probes,
-        control_voltage_probes=control_voltage_probes,
-    )
+    return result

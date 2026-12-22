@@ -1,11 +1,11 @@
 Maxwell Circuit 电路生成器
 ================================
-版本：1.1.6
+版本：2.0.0
 
 入口：maxwell_accelerator_builder.pyw 的“External Circuit 生成器”页
 配置：default.ini
 拓扑：支持单路Boost、奇偶Boost与薄膜电容+模拟SCR；Circuit 页为单层布局，拓扑下拉框与工程选项位于同一页面。
-SW_V4、VPWL/VPULSE 与位置变量回退参数只在 default.ini 中编辑，GUI 不再显示这些子标签页。
+选择薄膜电容+模拟SCR (SW_I4) 后可直接填写门极时长并选择是否启用各级续流支路。
 
 电压探针
 --------
@@ -78,8 +78,9 @@ $mass_coil 公式长达 635 字节，会导致尾部被误识别为不支持的�
 拆成较短的项目变量。清理仅作用于 SPH 文件，不修改工程中的质量计算变量。
 导入与 Parameter Values 更新后检查 AEDT 新增错误消息；PyAEDT 返回 True
 而 AEDT 报解析错误时，界面显示失败，不再误报成功。
-导入后还会直接查询 Maxwell Design 的 Results/BranchCurrent；生成的每级电流表
-必须能找到 BranchCurrent(VFw_n)。缺少任何一级或没有瞬态分析设置时会明确报错。
+导入后直接查询 Maxwell Design 的 Results/BranchCurrent。启用续流时核对各级
+BranchCurrent(VFw_n)，SCR 还会核对各级 BranchCurrent(VGate_n)。
+缺少已生成的探针或没有瞬态分析设置时会明确报错。
 原生手动导出不会经过清理。手动处理现有 SPH 可调用
 prepare_external_circuit_netlist(path)，或使用“导出 Circuit 并同步 Parameter Values”。
 
@@ -151,7 +152,7 @@ Winding / R_coil / DIODE：保持默认 0°。
 续流支路位于电容右侧，二极管阴极向上，电流表正端向下；级间距为 3200 mil。
 二极管直接以 90°、电流表直接以 180° 创建，避免旋转前临时引脚吸附到控制回路。
 原有主二极管 DIODE_n、储能 ESR 与级联接线保持不变。
-薄膜电容+模拟SCR拓扑不添加该支路。重新生成电路后生效，完成提示会列出
+薄膜电容+模拟SCR 可选择同样的支路，阴极接 C_film_n 正极。重新生成后，完成提示会列出
 续流二极管 D_Fw_n 与电流表 Fw_n 的数量。
 重建同名 Circuit 时会先重命名旧设计，再创建同名新设计，最后删除旧设计，
 避免 AEDT 2024 R2 的已删除设计名称占用问题。
@@ -210,8 +211,8 @@ Ground / GPort
 Ground 是 GPort@... schematic port，原生 GetComponentPins() 可返回空。
 仅 Ground 使用 PyAEDT component.pins[0] 提供的唯一 synthetic pin。
 
-VPULSE 参数
------------
+Boost 的 VPULSE 参数
+--------------------
 Type = POS
 V1   = 0V
 V2   = 1.25*$V
@@ -239,10 +240,9 @@ Period 默认 = 1e9mm
 绝对模式保留上述 $proj_initZ 逻辑及 0–12mm 优化范围。
 归一化模式使用无单位的 $proj_initZ_Norm，缺失时为 0，允许 0–1（含边界）。
 已有合法值保持不变；带单位、越界、非实数或非有限数值会报错。
-归一化模式的 Moving Vector：
-  0,0,$proj_initZ_Norm*$coil_Len_1
-归一化模式的第二级起 VPULSE Td：
-  $POSon_n-$proj_initZ_Norm*$coil_Len_1
+归一化模式的 Moving Vector 仍为 0,0,$proj_initZ。
+  $proj_initZ = $proj_initZ_Norm*$coil_Len_1
+第二级起 VPULSE 使用 Td=$POSon_n-$proj_initZ。
 线圈长度变量名始终遵循 [variable_prefixes] length。设为 Coil_Len 时，
 上述表达式中的 $coil_Len_1 对应替换为 $Coil_Len_1。
 第一级保持原有预触发逻辑。提示行可点击复制当前模式的 Moving Vector。
@@ -250,21 +250,56 @@ Period 默认 = 1e9mm
 同步修改动子的 Move 向量。程序不会自动重写用户已经绘制的动子或 Move 历史。
 Optimetrics 只启用所选初始位置变量；归一化范围为无单位的 Min=0、Max=1。
 
-薄膜电容+模拟SCR
------------------
-每一级独立成环，各级之间没有直接连线：
-  C_film_n.n1（正极）-> Winding_n.n1
-  Winding_n.n2 -> DIODE_n.n1
-  DIODE_n.n2 -> SW_n.n1
-  SW_n.n2 -> C_film_n.n2（负极）-> Ground
+薄膜电容+模拟SCR (SW_I4)
+------------------------
+在 External Circuit 生成器里选择此拓扑，输入 SCR 门极脉冲时长（µs），按需勾选
+“每级启用续流二极管和电流表”。点“生成并回写 External Circuit”重建电路。
+“导出 Circuit 并同步 Parameter Values”只会重导已有电路图，不能替代重建。
 
-控制回路使用 VPULSE：
-  VPULSE_n.n1 -> SW_n.n3
-  VPULSE_n.n2 -> SW_n.n4 -> Ground
-  第一级 Td=$POSon_1；第二级起 Td=$POSon_n-$proj_initZ。
-  Pw=1e9mm，用于模拟 SCR 触发后持续导通。
+default.ini 中的默认值如下。旧配置缺少此节时采用相同默认值。
+[scr]
+gate_width_us = 100
+freewheel = true
 
-该拓扑不创建 R_coil_n、R_VPULSE_n、R_ESR_n 或 R_last。
+勾选时各级增加 Ground -> Fw_n.n1 -> Fw_n.n2 -> D_Fw_n.n1 -> D_Fw_n.n2
+-> C_film_n.n1。取消后所有 SCR 级都不装这一对元件。两种 Boost 仍固定启用续流。
+电容反充和钳位状态可用 NodeVoltage(IVC_n) 检查。关闭续流后可能出现显著反压。
+
+主回路及保持
+  C_film_n.n1 -> Winding_n -> DIODE_n 正向 -> SW_I4.n1
+  SW_I4.n2 与 n3 相连，Gate_n 电流表负端也接在此节点
+  SW_I4.n4 和 C_film_n.n2 各自接地
+SW_I4 的理想电流控制端检测绕组电流与门极电流之和。主回路不串采样电阻。
+开通阈值 20 A，保持阈值 0.1 A。撤去门极后绕组电流维持导通，电流降至保持
+阈值以下后关断。串联二极管负责反向阻断。这是带滞回的行为模型，未模拟器件
+反向恢复、结温等过程。沿用原薄膜支路，无额外 R_coil、ESR 或末级返回电阻。
+
+位置与定时
+  第一级 Td=$POSon_1，默认 -1000mm，初始已越过门槛。
+  第二级起 Td=$POSon_n-$proj_initZ，沿用绝对或归一化初位。
+  NodeVoltage(ICTRL_n) 为位置电平。测量矩形门极电流请用 BranchCurrent(VGate_n)。
+  监测续流请同时查看 BranchCurrent(VFw_n) 和 Current(Winding_n)。
+VPULSE 的 Type=POS，检测正向过线，0 到 30 V 的阶跃通过定时电容和 1 kΩ 电阻
+驱动辅助 SW_V4。定时电容数值（nF）等于输入的时长（µs）。控制电压从 30 V
+衰减到 30/e V 时停止送流。辅助开关导通电阻 1 mΩ，门极限流电阻 0.999 Ω，
+门极电流约为 30 A。主开关由 SW_I4 独立保持。$POSdur_n 不参与 SCR 定时。
+按单向行程使用，脉冲结束前若反向跨回门槛可能截短脉冲，再次过线可能重触发。
+瞬态步长会影响开关时刻和脉宽。建议每个脉宽至少取 10 到 20 步，缩短步长复核。
+本次实测步长 5 µs。第二级到位后隔一步出现门极电流，再隔一步绕组电流上升。
+
+Python 调用保留 topology="film_capacitor_scr"，用 scr_gate_width_us 和
+scr_freewheel 配置。旧 scr_hold_pulse_width 和 SCR_HOLD_PULSE_WIDTH 已移除，
+请按实际时间重新指定。直接调用 connect_thin_film_scr_stage 时需要传入定时支路
+和门极探针，推荐改用 build_accelerator_external_circuit。
+
+实测复现
+在已安装 PyAEDT 和 Maxwell 的机器上，从项目根目录执行以下命令。
+  python tools/validate_scr_motion.py --version 2026.1
+  python tools/validate_scr_motion.py --version 2026.1 --off
+  python tools/validate_scr_motion.py --version 2026.1 --fast --width-us 100
+每次创建独立的无界面会话，保存含动子和三绕组的 TransientZ 工程、网表与 CSV
+至 tools/temp_tools 下的独立目录。可用 --output 指定输出父目录。算例用于验证
+触发和续流逻辑，线性磁性动子与负载参数不代表实际装置的精度或性能。
 
 DIODE_Model 参数
 ----------------
